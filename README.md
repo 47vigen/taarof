@@ -1,5 +1,12 @@
 # taarof
 
+<a href="docs/film/taarof.mp4?raw=true">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/film/poster.jpg">
+    <img src="docs/film/loop.webp" width="800" alt="Four cartoon agents beat up the words TEST and BUILD until the memory of their one Mac is full. Then two of them stop at a door: after you. No, after you. Taarof.">
+  </picture>
+</a>
+
 **Taarof** is the Persian art of saying "no, you go first". This tool teaches it to the heavy commands of your Mac.
 
 When several coding agents work on one Mac, each starts its tests as if it were alone. Together they want more than there
@@ -133,3 +140,6 @@ blood build panel.main -o build/panel
 0.0.25 refuses in seven functions that are not used here.
 
 [Apache 2.0](LICENSE). The binaries contain parts of Blood; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+The film at the top was made with [Bloodshot](https://github.com/anomalyco/bloodshot).
+[Download it whole](docs/film/taarof.mp4?raw=true): 59 seconds, with sound, 7 MB.
