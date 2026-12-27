@@ -1,0 +1,11 @@
+{
+  "name": "Node test runners and compilers",
+  "programs": ["vitest", "jest", "mocha", "playwright", "tsc", "eslint"],
+  "links": [],
+  "heavy": ["*"],
+  "light": ["dev", "watch", "--watch", "-w", "--ui", "--version", "-v", "--help", "install", "show-report", "codegen", "open"],
+  "examples": {
+    "heavy": ["vitest run", "jest", "tsc --noEmit", "playwright test", "eslint ."],
+    "light": ["vitest --watch", "vitest watch", "tsc -w", "playwright install", "tsc --version", "playwright show-report"]
+  }
+}

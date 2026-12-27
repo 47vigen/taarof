@@ -1,0 +1,14 @@
+{
+  "name": "Cargo",
+  "programs": ["cargo"],
+  "heavy": ["build", "b", "test", "t", "nextest", "check", "c", "clippy", "bench", "doc"],
+  "light": ["--version", "--list", "watch"],
+  "packages": ["add", "remove", "update", "search", "info", "new", "init"],
+  "suite": { "words": ["test", "t", "nextest"], "with": ["--workspace"] },
+  "examples": {
+    "heavy": ["cargo build --release", "cargo test", "cargo clippy --all-targets", "cargo +nightly check", "cargo nextest run"],
+    "light": ["cargo --version", "cargo add serde", "cargo fmt", "cargo new check", "cargo metadata"],
+    "suite": ["cargo test --workspace"],
+    "part": ["cargo test", "cargo build --workspace"]
+  }
+}

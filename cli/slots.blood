@@ -1,0 +1,136 @@
+/// A run's workers each hold one numbered lock file. The kernel drops the lock however the worker ends.
+namespace taarof
+
+const LOCK_EX_NB: i32 = 6
+const PRIVATE_FILE: u32 = 384
+const POLL_MS: i64 = 30
+/// `go test` kills a test binary one minute after its `-timeout`, and the wait here counts. Within that
+/// minute the test still gets all the time it asked for.
+const GO_WAIT_MS: u64 = 50_000
+/// Compilers have no timeout, and neither do the Node and Python workers, which wait as long.
+const LONG_SLOT_WAIT_MS: u64 = 300_000
+
+pub shareable extern service Exec {
+    priv fn execvp(file: std.ffi.CStr, @ptr argv: [u64]) -> i32 = "execvp";
+    priv fn close(fd: i32) -> i32 = "close";
+    priv fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, replace: i32) -> i32 = "setenv";
+    priv fn poll(mut one: PollFd, count: u32, wait_ms: i32) -> i32 = "poll";
+}
+
+/// Locks `path` until this process ends, or answers -1 when another holds it. An `inherited` lock
+/// survives `exec` and passes to children.
+pub fn try_lock(path: str, inherited: bool) -> i32 needs { Exec, std.os.Libc } {
+    let flags = std.os.O_RDWR | std.os.O_CREAT | O_NOFOLLOW_ANY | (if inherited { 0 } else { std.os.O_CLOEXEC })
+    let fd = std.os.Libc.open(path, flags, PRIVATE_FILE) ?? -1
+    if fd < 0 { return -1 }
+    let locked = try { let _ = std.os.Libc.flock(fd, LOCK_EX_NB)?; true } catch { std.os.Errno { .. } => false }
+    if locked { return fd }
+    let _ = Exec.close(fd)
+    -1
+}
+
+pub fn unlock(fd: i32) needs { Exec } { let _ = Exec.close(fd) }
+
+/// The pid that last took slot `i`, or 0.
+pub fn slot_owner(dir: str, i: u64) -> i32 needs { std.sys.Fs } {
+    (read_number("$dir/slot.$i") ?? 0).to_i32()
+}
+
+/// Waits until fewer than the limit are working, then takes a slot. The limit is read again on every
+/// try, which is what lets a run grow and shrink while it goes.
+pub fn take_slot(dir: str, max_wait_ms: u64) needs { Exec, machine.Sys, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let clock = std.time.Timer.start()
+    while clock.elapsed_ms() < max_wait_ms {
+        // No limit file: the run is over or was cleaned up, so there is nothing to wait for.
+        if !(std.sys.Fs.exists("$dir/limit") ?? false) { return }
+        let limit = read_number("$dir/limit") ?? 0
+        let working: u64 = 0
+        let i: u64 = 0
+        while working < limit {
+            let fd = try_lock("$dir/slot.$i", true)
+            if fd >= 0 {
+                let _ = std.os.Libc.write(fd, std.bytes.of_str("${std.sys.Process.pid()}        ")) ?? 0
+                return
+            }
+            // Something the worker left behind can keep its lock. That is not a working worker.
+            let owner = slot_owner(dir, i)
+            if owner == 0 || machine.is_alive(owner) { working += 1 }
+            i += 1
+        }
+        std.time.sleep(std.time.millis(POLL_MS))
+    }
+}
+
+/// Becomes `args`: same pid, so signals and the exit status stay what the caller expects.
+pub fn become(args: [str]) needs { Exec } fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        let argv: Vec<u64> = []
+        for a in args { argv.push(std.ffi.CStr.from_str(a)?.as_ptr()) }
+        argv.push(0)
+        let _ = Exec.execvp(std.ffi.CStr.from_str(args[0])?, argv)
+    }
+}
+
+/// Changes the environment that `become` passes on. Each entry is `NAME=value`.
+pub fn set_env(entries: [str]) needs { Exec } fails { std.Malformed } {
+    provide { std.mem.Arena } {
+        for e in entries {
+            let at = e.find("=") ?? continue
+            let _ = Exec.setenv(std.ffi.CStr.from_str(e[..at])?, std.ffi.CStr.from_str(e[at + 1..])?, 1)
+        }
+    }
+}
+
+/// `go test` stops caching results when `-exec` is set, because the program might run elsewhere.
+/// Ours runs here, so it writes the log of inputs that the cache needs.
+pub fn go_test_args(args: [str]) -> Vec<str> {
+    let out: Vec<str> = args.to_vec()
+    let runs_a_test = false
+    for a in args {
+        if a.starts_with("-test.testlogfile") { return out }
+        if a == "-test.paniconexit0" { runs_a_test = true }
+    }
+    let dir = std.path.parent(args[0]) ?? ""
+    if runs_a_test && dir != "" { out.push("-test.testlogfile=${std.path.join(dir, "testlog.txt")}") }
+    out
+}
+
+/// `go_js_wasm_exec` and the like, for a build that is not for this Mac.
+pub fn other_runner() -> Option<str> needs { std.sys.Env } {
+    let os = std.sys.Env.var_non_empty("GOOS") ?? "darwin"
+    let arch = std.sys.Env.var_non_empty("GOARCH") ?? "arm64"
+    if os == "darwin" && arch == "arm64" { .None } else { .Some("go_${os}_${arch}_exec") }
+}
+
+/// Cargo calls a wrapper by one name, without room for a word such as `gate`.
+pub const RUSTC_GATE: str = "taarof-rustc"
+
+/// What Cargo calls in place of the compiler, with the compiler and its arguments. Cargo keeps its own number
+/// of these going; the ones without a slot only wait. Its questions to the compiler have no real crate name.
+pub fn gate_rustc(args: [str]) -> u8
+    needs { Exec, machine.Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let compiles = false
+    for i in 1..args.len() { if args[i - 1] == "--crate-name" && args[i] != "___" { compiles = true } }
+    if compiles && std.sys.Env.var_non_empty("TAAROF_RUN") is .Some(dir) { take_slot(dir, LONG_SLOT_WAIT_MS) }
+    become(args) ?? ()
+    std.sys.Stdio.eprintln("taarof: cannot run ${args[0]}")
+    127
+}
+
+/// What `go test -exec` calls for every test binary.
+pub fn gate(args: [str]) -> u8
+    needs { Exec, machine.Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    // `-exec` hides the program Go itself would look for to run a test built for another system.
+    if other_runner() is .Some(name) {
+        let through: Vec<str> = [name]
+        for a in args { through.push(a.clone()) }
+        become(through) ?? ()
+        // Go too runs it directly when there is no such program.
+    }
+    let dir = std.sys.Env.var_non_empty("TAAROF_RUN") ?? ""
+    let is_test = args[0].ends_with(".test")
+    if dir != "" && is_test { take_slot(dir, GO_WAIT_MS) }
+    become(if is_test { go_test_args(args) } else { args.to_vec() }) ?? ()
+    std.sys.Stdio.eprintln("taarof: cannot run ${args[0]}")
+    127
+}

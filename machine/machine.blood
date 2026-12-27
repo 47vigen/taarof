@@ -1,0 +1,244 @@
+namespace machine
+
+const HOST_CPU_LOAD_INFO: i32 = 3
+const HOST_VM_INFO64: i32 = 4
+const VM_WORDS: u32 = 38
+const RUSAGE_INFO_V6: i32 = 6
+const MB: u64 = 1048576
+const EPERM: i32 = 1
+const CTL_KERN: i32 = 1
+const KERN_PROCARGS2: i32 = 49
+/// macOS answers a buffer that is too small with the end of the data, not the start.
+pub const ARGS_CAP: u64 = 262144
+const PROC_PIDVNODEPATHINFO: i32 = 9
+const PROC_PIDT_SHORTBSDINFO: i32 = 13
+const CWD_AT: u64 = 152
+
+@repr(C) @derive(Copy)
+priv struct Rusage { words: [u64; 64] }
+@repr(C) @derive(Copy)
+priv struct CpuTicks { user: u32, system: u32, idle: u32, nice: u32 }
+@repr(C) @derive(Copy)
+priv struct Timebase { numer: u32, denom: u32 }
+@repr(C) @derive(Copy)
+priv struct Swap { total: u64, avail: u64, used: u64, page: u32, encrypted: u32 }
+
+/// `struct proc_bsdshortinfo`: the process, its parent, and things not needed here.
+@repr(C)
+priv struct Short { words: [u32; 16] }
+
+/// `struct proc_vnodepathinfo`: the working folder's path is at `CWD_AT`.
+@repr(C)
+priv struct Folders { bytes: [u8; 2352] }
+
+/// `struct statfs`: the block size is the first half of word 0, then come all, free and usable blocks.
+@repr(C)
+priv struct Volume { words: [u64; 271] }
+
+/// `struct vm_statistics64`, up to and including the page counts this reads.
+@repr(C) @derive(Copy)
+priv struct VmStats {
+    free: u32
+    active: u32
+    inactive: u32
+    wired: u32
+    events: [u64; 9]
+    purgeable: u32
+    speculative: u32
+    compression: [u64; 4]
+    compressor: u32
+    throttled: u32
+    external: u32
+    internal: u32
+    uncompressed: u64
+}
+
+pub shareable extern service Sys {
+    priv fn host() -> u32 = "mach_host_self";
+    priv fn vm(host: u32, flavor: i32, mut out: VmStats, mut words: u32) -> i32 = "host_statistics64";
+    priv fn cpu(host: u32, flavor: i32, mut out: CpuTicks, mut words: u32) -> i32 = "host_statistics";
+    priv fn timebase(mut out: Timebase) -> i32 = "mach_timebase_info";
+    priv fn children(pid: i32, @ptr mut out: [i32], bytes: i32) -> i32 = "proc_listchildpids";
+    priv fn all_pids(@ptr mut out: [i32], bytes: i32) -> i32 = "proc_listallpids";
+    priv fn args(mut name: [i32], @ptr mut out: [u8], mut len: u64, new: u64, new_len: u64) -> i32 = "sysctl";
+    priv fn folders(pid: i32, flavor: i32, arg: u64, mut out: Folders, bytes: i32) -> i32 = "proc_pidinfo";
+    priv fn short(pid: i32, flavor: i32, arg: u64, mut out: Short, bytes: i32) -> i32 = "proc_pidinfo";
+    priv fn rusage(pid: i32, flavor: i32, mut out: Rusage) -> i32 = "proc_pid_rusage";
+    priv fn number(name: std.ffi.CStr, mut out: u64, mut len: u64, new: u64, new_len: u64) -> i32 = "sysctlbyname";
+    priv fn swap(name: std.ffi.CStr, mut out: Swap, mut len: u64, new: u64, new_len: u64) -> i32 = "sysctlbyname";
+    priv fn volume(path: std.ffi.CStr, mut out: Volume) -> i32 = "statfs";
+    priv fn uid() -> u32 = "getuid";
+    priv fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill";
+}
+
+/// `used_mb` counts what Activity Monitor calls "Memory Used": app, wired and compressed pages.
+@derive(Copy, Show)
+pub struct Memory { pub total_mb: u64, pub used_mb: u64, pub swap_mb: u64 }
+
+/// Below this share of free memory the Mac is tight.
+pub const TIGHT_PCT: u64 = 8
+
+pub fn is_short(total_mb: u64, used_mb: u64) -> bool {
+    (total_mb - std.num.min(used_mb, total_mb)) * 100 < total_mb * TIGHT_PCT
+}
+
+/// The disk that holds everything a person keeps on this Mac.
+@derive(Copy, Show)
+pub struct Storage { pub total_mb: u64 = 0, pub free_mb: u64 = 0 }
+
+/// Below this share of free storage builds and swapping soon fail.
+pub const LOW_STORAGE_PCT: u64 = 10
+
+pub fn storage() -> Storage needs { Sys } {
+    let v = Volume { words: [0; 271] }
+    if Sys.volume(c"/System/Volumes/Data", mut v) != 0 { return Storage {} }
+    let block = v.words[0] & 0xFFFF_FFFF
+    Storage { total_mb: v.words[1] * block / MB, free_mb: v.words[3] * block / MB }
+}
+
+pub fn Storage.is_low(s: Storage) -> bool { s.free_mb * 100 < s.total_mb * LOW_STORAGE_PCT }
+
+/// CPU ticks since boot. Two readings give the busy share between them.
+@derive(Copy)
+pub struct Cpu { priv busy: u64, priv total: u64 }
+
+/// One process. `runnable_ns` is time spent wanting a core, running or not; `ended_cpu_ns` is what
+/// its ended children used, theirs included.
+@derive(Copy, Show)
+pub struct Usage { pub mb: u64, pub cpu_ns: u64, pub runnable_ns: u64, pub ended_cpu_ns: u64 }
+
+priv fn number(name: std.ffi.CStr) -> u64 needs { Sys } {
+    let out: u64 = 0
+    let len: u64 = 8
+    let _ = Sys.number(name, mut out, mut len, 0, 0)
+    out
+}
+
+pub fn cores() -> u64 needs { Sys } { std.num.max(number(c"hw.ncpu"), 1) }
+
+pub fn memory() -> Memory needs { Sys } {
+    let page = number(c"hw.pagesize")
+    let v = VmStats {
+        free: 0, active: 0, inactive: 0, wired: 0, events: [0; 9], purgeable: 0, speculative: 0,
+        compression: [0; 4], compressor: 0, throttled: 0, external: 0, internal: 0, uncompressed: 0
+    }
+    let words = VM_WORDS
+    let _ = Sys.vm(Sys.host(), HOST_VM_INFO64, mut v, mut words)
+    let app = v.internal.to_u64() - std.num.min(v.purgeable, v.internal).to_u64()
+    let pages = app + v.wired.to_u64() + v.compressor.to_u64()
+    let swap = Swap { total: 0, avail: 0, used: 0, page: 0, encrypted: 0 }
+    let len: u64 = 32
+    let _ = Sys.swap(c"vm.swapusage", mut swap, mut len, 0, 0)
+    Memory { total_mb: number(c"hw.memsize") / MB, used_mb: pages * page / MB, swap_mb: swap.used / MB }
+}
+
+pub fn cpu() -> Cpu needs { Sys } {
+    let t = CpuTicks { user: 0, system: 0, idle: 0, nice: 0 }
+    let words: u32 = 4
+    let _ = Sys.cpu(Sys.host(), HOST_CPU_LOAD_INFO, mut t, mut words)
+    let busy = t.user.to_u64() + t.system.to_u64() + t.nice.to_u64()
+    Cpu { busy, total: busy + t.idle.to_u64() }
+}
+
+/// The busy share of all cores between two readings, 0 to 100.
+pub fn Cpu.percent_since(now: Cpu, before: Cpu) -> u64 {
+    if now.total <= before.total || now.busy < before.busy { return 0 }
+    (now.busy - before.busy) * 100 / (now.total - before.total)
+}
+
+pub fn user_id() -> u32 needs { Sys } { Sys.uid() }
+
+/// An agent's sandbox may forbid signals to other processes. "Not allowed" still means it is there.
+pub fn is_alive(pid: i32) -> bool needs { Sys } {
+    if pid <= 0 { return false }
+    try { Sys.kill(pid, 0)? == 0 } catch { std.os.Errno { code } => code == EPERM }
+}
+
+pub fn send_signal(pid: i32, signal: i32) needs { Sys } { let _ = Sys.kill(pid, signal) ?? -1 }
+
+/// `.None` once the process is gone.
+pub fn usage(pid: i32) -> Option<Usage> needs { Sys } {
+    let r = Rusage { words: [0; 64] }
+    if Sys.rusage(pid, RUSAGE_INFO_V6, mut r) != 0 { return .None }
+    let base = Timebase { numer: 1, denom: 1 }
+    let _ = Sys.timebase(mut base)
+    let to_ns = base.numer.to_u64()
+    let per = std.num.max(base.denom.to_u64(), 1)
+    .Some(Usage {
+        mb: r.words[9] / MB
+        cpu_ns: (r.words[2] + r.words[3]) * to_ns / per
+        runnable_ns: r.words[36] * to_ns / per
+        ended_cpu_ns: (r.words[12] + r.words[13]) * to_ns / per
+    })
+}
+
+/// When a process began, in the system's own ticks, or 0 once it is gone. A pid alone may have been given
+/// to another process since it was read.
+pub fn started(pid: i32) -> u64 needs { Sys } {
+    let r = Rusage { words: [0; 64] }
+    if Sys.rusage(pid, RUSAGE_INFO_V6, mut r) != 0 { 0 } else { r.words[10] }
+}
+
+/// The process that started `pid`, or 0.
+pub fn parent_of(pid: i32) -> i32 needs { Sys } {
+    let out = Short { words: [0; 16] }
+    if Sys.short(pid, PROC_PIDT_SHORTBSDINFO, 0, mut out, 64) < 64 { 0 } else { out.words[1].to_i32() }
+}
+
+/// `root` and every process below it.
+pub fn tree(root: i32) -> Vec<i32> needs { Sys } {
+    let all: Vec<i32> = [root]
+    let at: u64 = 0
+    let found: [i32; 512] = [0; 512]
+    while at < all.len() {
+        let n = Sys.children(all[at], mut found, 2048)
+        for i in 0..std.num.clamp(n, 0, 512).to_u64() {
+            if !all.contains(found[i]) { all.push(found[i]) }
+        }
+        at += 1
+    }
+    all
+}
+
+pub fn all_pids() -> Vec<i32> needs { Sys } {
+    let found: [i32; 4096] = [0; 4096]
+    let n = Sys.all_pids(mut found, 16384)
+    found[0..std.num.clamp(n, 0, 4096).to_u64()].to_vec()
+}
+
+/// The words a process was started with, read through `scratch` of `ARGS_CAP` bytes. Empty for
+/// processes this user may not read.
+pub fn args_of(pid: i32, mut scratch: Vec<u8>) -> Vec<str> needs { Sys } {
+    let name: [i32; 3] = [CTL_KERN, KERN_PROCARGS2, pid]
+    let len = scratch.len()
+    if Sys.args(mut name, mut scratch, mut len, 0, 0) != 0 { return [] }
+    parse_args(scratch.view_of()[0..std.num.min(len, scratch.len())])
+}
+
+/// `b` holds the argument count, the program's path, zeros, then the arguments and the environment.
+pub fn parse_args(b: [u8]) -> Vec<str> {
+    let words: Vec<str> = []
+    if b.len() < 4 { return words }
+    let count = b[0].to_u64() | (b[1].to_u64() << 8)
+    let at: u64 = 4
+    while at < b.len() && b[at] != 0 { at += 1 }
+    while at < b.len() && b[at] == 0 { at += 1 }
+    let start = at
+    while at < b.len() && words.len() < count {
+        if b[at] == 0 {
+            words.push(std.text.from_utf8_lossy(b[start..at]))
+            start = at + 1
+        }
+        at += 1
+    }
+    words
+}
+
+/// The folder a process works in, or "" when it cannot be read.
+pub fn folder_of(pid: i32) -> str needs { Sys } {
+    let out = Folders { bytes: [0; 2352] }
+    if Sys.folders(pid, PROC_PIDVNODEPATHINFO, 0, mut out, 2352) < 2352 { return "" }
+    let end = CWD_AT
+    while out.bytes[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(out.bytes[CWD_AT..end])
+}

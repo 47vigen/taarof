@@ -1,0 +1,19 @@
+/// What the Mac is doing right now: memory, CPU and the processes under a command.
+Package {
+    name: "machine"
+    ffi: Ffi { symbols: [
+        "host_statistics64",
+        "host_statistics",
+        "mach_host_self",
+        "mach_timebase_info",
+        "proc_listallpids",
+        "proc_listchildpids",
+        "proc_pid_rusage",
+        "proc_pidinfo",
+        "sysctl",
+        "sysctlbyname",
+        "kill",
+        "getuid",
+        "statfs",
+    ] }
+}

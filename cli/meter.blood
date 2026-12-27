@@ -1,0 +1,72 @@
+/// What a run used, and whether the Mac was to blame when it failed.
+namespace taarof
+
+/// Waiting for a core this much of the time makes timeouts in tests likely.
+const STARVED_PCT: u64 = 35
+/// A wide run fills the cores by itself. It was only crowded out when others took this much of them.
+/// Runs alone on a quiet Mac measure up to 26, runs on a crowded one 80 to 90.
+const OTHERS_PCT: u64 = 40
+const TIGHT_SECONDS: u64 = 3
+
+/// What the command's processes used, as far as one look a second can tell.
+pub struct Meter {
+    pub last: Map<i32, machine.Usage>
+    pub cpu_ns: u64 = 0
+    pub runnable_ns: u64 = 0
+    pub peak_mb: u64 = 0
+    pub peak_live: u64 = 0
+    pub tight_s: u64 = 0
+    pub busy_pct_sum: u64 = 0
+    pub looks: u64 = 0
+}
+
+/// The share of all cores that went to anything but this command.
+pub fn others_pct(busy_pct: u64, cpu_ns: u64, ran_ms: u64, cores: u64) -> u64 {
+    let own = cpu_ns / 10_000 / std.num.max(ran_ms * cores, 1)
+    busy_pct - std.num.min(own, busy_pct)
+}
+
+/// The share of its runnable time a command spent without a core.
+pub fn starved_pct(cpu_ns: u64, runnable_ns: u64) -> u64 {
+    if runnable_ns == 0 || cpu_ns >= runnable_ns { 0 } else { (runnable_ns - cpu_ns) * 100 / runnable_ns }
+}
+
+/// Adds what every process used since the last look and answers their memory now.
+pub fn Meter.read(mut m: Meter, pids: [i32]) -> u64 needs { machine.Sys } {
+    let mb: u64 = 0
+    let now: Map<i32, machine.Usage> = Map.new()
+    for pid in pids {
+        let .Some(u) = machine.usage(pid) else { continue }
+        let before = m.last.lookup(pid) ?? machine.Usage { mb: 0, cpu_ns: 0, runnable_ns: 0, ended_cpu_ns: 0 }
+        m.cpu_ns += u.cpu_ns - std.num.min(before.cpu_ns, u.cpu_ns)
+        m.runnable_ns += u.runnable_ns - std.num.min(before.runnable_ns, u.runnable_ns)
+        mb += u.mb
+        now.insert(pid, u)
+    }
+    m.last = move now
+    m.peak_mb = std.num.max(m.peak_mb, mb)
+    mb
+}
+
+/// Only tests have timeouts. A compiler that says no would say no on a quiet Mac too.
+pub fn ran_tests(command: str, peak_live: u64) -> bool {
+    peak_live > 0 || has_word(command.replace(" ", ":"), BROWSER_WORDS)
+}
+
+const TIMEOUT_WORDS: [str; 4] = ["timed out", "timeout", "deadline exceeded", "etimedout"]
+
+/// Whether the end of a failed run speaks of a timeout, or of a process the system killed.
+pub fn hit_a_limit(ending: str, ran_tests: bool) -> bool {
+    let low = std.text.ascii_lower_str(ending)
+    if ran_tests { for w in TIMEOUT_WORDS { if low.contains(w) { return true } } }
+    low.contains("signal: killed")
+}
+
+/// How crowded the Mac was during a run, or nothing when the run had room.
+pub fn crowd(starved: u64, others: u64, tight_s: u64) -> Option<str> {
+    let no_cpu = starved >= STARVED_PCT && others >= OTHERS_PCT
+    let why: Vec<str> = []
+    if no_cpu { why.push("other work used $others% of the CPU and this waited for a core $starved% of the time") }
+    if tight_s >= TIGHT_SECONDS { why.push("memory was tight for $tight_s s") }
+    if why.is_empty() { .None } else { .Some(std.text.join(why, ", and ")) }
+}

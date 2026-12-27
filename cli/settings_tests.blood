@@ -1,0 +1,29 @@
+namespace taarof
+
+test "settings may leave parts out, and a broken file changes nothing" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.set("TAAROF_HOME", "/s")
+        assert read_settings("/s") == Settings {}
+        std.sys.Fs.make_dir_all("/s/settings")?
+        std.sys.write_text("/s/settings/config.json", "{\"full_checks\": 2, \"later\": [1]}")?
+        assert read_settings("/s").full_checks == 2
+        std.sys.write_text("/s/settings/config.json", "{full_checks: 2")?
+        assert read_settings("/s") == Settings {}
+    }
+}
+
+test "a command left alone is matched by whole words" {
+    let s = Settings { leave_alone: ["go vet", " pnpm lint "] }
+    assert s.leaves_alone(["/opt/homebrew/bin/go", "vet", "./..."]) && s.leaves_alone(["pnpm", "lint"])
+    assert !s.leaves_alone(["go", "vetting"]) && !s.leaves_alone(["go", "test"]) && !Settings { leave_alone: [""] }.leaves_alone(["go"])
+}
+
+test "one variable turns it off" {
+    provide { std.sys.Env.Test } {
+        assert !is_off()
+        std.sys.Env.Test.set("TAAROF_OFF", "0")
+        assert !is_off()
+        std.sys.Env.Test.set("TAAROF_OFF", "1")
+        assert is_off()
+    }
+}

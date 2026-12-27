@@ -1,0 +1,11 @@
+{
+  "name": "pytest, tox and nox",
+  "programs": ["pytest", "py.test", "tox", "nox"],
+  "in_front": ["pytest"],
+  "heavy": ["*"],
+  "light": ["--version", "--help", "-h", "--fixtures", "--collect-only", "--co"],
+  "examples": {
+    "heavy": ["pytest", "pytest -n auto tests/", "tox -e py313"],
+    "light": ["pytest --version", "pytest --collect-only -q"]
+  }
+}

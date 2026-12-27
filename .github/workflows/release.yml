@@ -1,0 +1,82 @@
+name: release
+on:
+  push: { tags: ["v*"] }
+  # Without a tag it only builds and tries the package on a Mac that never saw it.
+  workflow_dispatch:
+permissions: { contents: read }
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    outputs:
+      archive: ${{ steps.pack.outputs.archive }}
+      version: ${{ steps.pack.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: .github/install-blood.sh
+      - run: blood pkg fetch
+      - run: blood test
+      - id: pack
+        env: { TAG: "${{ github.ref_name }}", KIND: "${{ github.ref_type }}" }
+        run: |
+          archive=$(packaging/package.sh)
+          version=$(build/taarof --version | cut -d' ' -f2)
+          if [ "$KIND" = tag ] && [ "$TAG" != "v$version" ]; then echo "the tag says $TAG, the program $version" >&2; exit 1; fi
+          echo "archive=$(basename "$archive")" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with: { name: package, path: "build/*.tar.gz", if-no-files-found: error }
+
+  fresh-mac:
+    needs: build
+    strategy: { matrix: { os: [macos-15, macos-26] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      ARCHIVE: ${{ needs.build.outputs.archive }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: package }
+      - name: Install it with Homebrew
+        run: |
+          sha=$(shasum -a 256 "$ARCHIVE" | cut -d' ' -f1)
+          brew tap-new --no-git local/try
+          packaging/formula.sh "$VERSION" "file://$PWD/$ARCHIVE" "$sha" > "$(brew --repository local/try)/Formula/taarof.rb"
+          brew install local/try/taarof
+          brew test local/try/taarof
+      - name: Set it up and see that commands are caught
+        run: |
+          mkdir -p ~/.claude
+          taarof init --yes --terminal
+          taarof init --show
+          mkdir try && cd try
+          echo '{"name": "try", "scripts": {"test": "node -e \"process.exit(process.env.TAAROF_RUN ? 0 : 1)\""}}' > package.json
+          zsh -lic 'npm test'
+          bash -lic 'npm test'
+          taarof report 1
+      - name: Take it out again
+        run: |
+          taarof init --remove
+          brew uninstall taarof
+          if grep -q taarof ~/.claude/settings.json ~/.zshrc ~/.zprofile; then exit 1; fi
+
+  publish:
+    needs: [build, fresh-mac]
+    if: github.ref_type == 'tag'
+    runs-on: macos-15
+    permissions: { contents: write }
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ARCHIVE: ${{ needs.build.outputs.archive }}
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: package }
+      - run: |
+          sha=$(shasum -a 256 "$ARCHIVE" | cut -d' ' -f1)
+          packaging/formula.sh "$VERSION" "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/$ARCHIVE" "$sha" > taarof.rb
+          gh release create "v$VERSION" "$ARCHIVE" taarof.rb --verify-tag --generate-notes

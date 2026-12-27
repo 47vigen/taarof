@@ -1,0 +1,21 @@
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+concurrency: { group: "ci-${{ github.ref }}", cancel-in-progress: true }
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: .github/install-blood.sh
+      - run: blood pkg fetch
+      - run: tools/embed.sh --check
+      - run: blood check cli machine panel
+      - run: blood test
+      - run: packaging/package.sh
+      - run: tests/safety.sh
+      - run: tests/init.sh --remove

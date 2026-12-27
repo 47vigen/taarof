@@ -1,0 +1,165 @@
+/// The parts of AppKit that `ui` does not cover: the menu bar item, its icon, staying out of the Dock, and lying on
+/// the desktop.
+namespace panel
+
+const ACCESSORY: i64 = 1
+/// Each click flips `state` and lights the button, so the item needs no target or action.
+const PUSH_ON_PUSH_OFF: u64 = 1
+const UTF8: u64 = 4
+const FIT_CONTENT: f64 = -1.0
+/// Left, right and other mouse buttons going down.
+const ANY_MOUSE_DOWN: u64 = 0x200000A
+
+/// An object the app keeps, or uses only within one autorelease pool.
+@derive(Copy)
+@repr(transparent) priv struct Obj { priv raw: u64 }
+
+priv extern service Cocoa {
+    @objc_class("NSApplication") fn application() -> objc.ObjcClass
+    @objc_class("NSEvent") fn event() -> objc.ObjcClass
+    @objc_class("NSImage") fn image() -> objc.ObjcClass
+    @objc_class("NSScreen") fn screen_class() -> objc.ObjcClass
+    @objc_class("NSStatusBar") fn status_bar() -> objc.ObjcClass
+    @objc_class("NSString") fn string_class() -> objc.ObjcClass
+    @objc_class("NSWorkspace") fn workspace() -> objc.ObjcClass
+
+    @objc("alloc") fn alloc(c: objc.ObjcClass) -> Obj
+    fn retain(o: Obj) -> Obj = "objc_retain"
+    @objc("stringWithUTF8String:") fn string_with(c: objc.ObjcClass, text: std.ffi.CStr) -> Obj
+    @objc("UTF8String") fn utf8(s: Obj) -> Option<str>
+    @objc("dataUsingEncoding:") fn encode(s: Obj, encoding: u64) -> Obj
+
+    @objc("sharedApplication") fn shared_app(c: objc.ObjcClass) -> Obj
+    @objc("setActivationPolicy:") fn set_policy(app: Obj, policy: i64) -> bool
+    @c_symbol("taarof_panel_keep_policy") fn keep_policy() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, i64) -> bool>
+    fn replace_method(
+        c: objc.ObjcClass, name: objc.ObjcSel
+        body: std.ffi.CFn<fn(std.ffi.Ptr<u8>, objc.ObjcSel, i64) -> bool>, types: std.ffi.CStr
+    ) -> Option<Obj> = "class_replaceMethod"
+    @objc("finishLaunching") fn finish_launching(app: Obj)
+    @objc("effectiveAppearance") fn appearance(app: Obj) -> Obj
+    @objc("name") fn name(appearance: Obj) -> Obj
+    @objc("sharedWorkspace") fn shared_workspace(c: objc.ObjcClass) -> Obj
+    @objc("accessibilityDisplayShouldReduceMotion") fn reduce_motion(workspace: Obj) -> bool
+
+    @objc("systemStatusBar") fn system_bar(c: objc.ObjcClass) -> Obj
+    @objc("statusItemWithLength:") fn new_item(bar: Obj, length: f64) -> Obj
+    @objc("button") fn button(item: Obj) -> Obj
+    @objc("setButtonType:") fn set_type(button: Obj, kind: u64)
+    @objc("state") fn state(button: Obj) -> i64
+    @objc("setState:") fn set_state(button: Obj, state: i64)
+    @objc("setToolTip:") fn set_tool_tip(button: Obj, text: Obj)
+    @objc("setAccessibilityLabel:") fn set_label(button: Obj, text: Obj)
+    @objc("setImage:") fn set_image(button: Obj, image: Obj)
+    @objc("initWithData:") fn init_image(image: Obj, data: Obj) -> Obj
+    @objc("setTemplate:") fn set_template(image: Obj, on: bool)
+
+    @objc("window") fn window(view: Obj) -> Option<Obj>
+    @objc("screen") fn screen(window: Obj) -> Option<Obj>
+    @objc("frame") fn frame(window: Obj) -> objc.CgRect
+    @objc("visibleFrame") fn visible_frame(screen: Obj) -> objc.CgRect
+
+    @objc("screens") fn screens(c: objc.ObjcClass) -> Obj
+    @objc("windows") fn windows(app: Obj) -> Obj
+    @objc("count") fn count(list: Obj) -> u64
+    @objc("objectAtIndex:") fn object_at(list: Obj, i: u64) -> Obj
+    @objc("title") fn window_title(window: Obj) -> Obj
+    @objc("occlusionState") fn occlusion(window: Obj) -> u64
+    @objc("setCollectionBehavior:") fn set_behavior(window: Obj, bits: u64)
+    @objc("setLevel:") fn set_level(window: Obj, level: i64)
+    fn level_of(key: i32) -> i32 = "CGWindowLevelForKey"
+
+    @objc("mouseLocation") fn mouse(c: objc.ObjcClass) -> objc.CgPoint
+    @objc("addGlobalMonitorForEventsMatchingMask:handler:")
+    fn monitor(c: objc.ObjcClass, mask: u64, handler: objc.ObjcBlock<fn(Obj) -> ()>) -> Option<Obj>
+    @objc("removeMonitor:") fn remove_monitor(c: objc.ObjcClass, monitor: Obj)
+    @objc_block("repeatable") fn on_event(f: Obj -> ()) -> objc.ObjcBlock<fn(Obj) -> ()>
+}
+
+@c_fn("taarof_panel_keep_policy")
+pub fn keep_policy(_this: std.ffi.Ptr<u8>, _cmd: objc.ObjcSel, _policy: i64) -> bool { true }
+
+/// Starts the app as one that lives in the menu bar only. `ui` asks for a Dock icon when it opens its
+/// first window, so from here on that request does nothing.
+priv fn start_app() -> Obj needs { Cocoa, objc.Runtime } {
+    let app = Cocoa.shared_app(Cocoa.application())
+    let _ = Cocoa.set_policy(app, ACCESSORY)
+    let _ = Cocoa.replace_method(Cocoa.application(), objc.Runtime.sel_register(c"setActivationPolicy:"), Cocoa.keep_policy(), c"B@:q")
+    Cocoa.finish_launching(app)
+    app
+}
+
+/// The menu bar item: its button, the icon of each level, and the level it shows.
+@derive(Copy)
+priv struct Item { button: Obj, idle: Obj, running: Obj, tight: Obj, shown: Option<Level> = .None }
+
+priv fn add_item() -> Item needs { Cocoa } {
+    let button = Cocoa.button(Cocoa.retain(Cocoa.new_item(Cocoa.system_bar(Cocoa.status_bar()), FIT_CONTENT)))
+    Cocoa.set_type(button, PUSH_ON_PUSH_OFF)
+    Item { button, idle: icon(.Idle), running: icon(.Running), tight: icon(.Tight) }
+}
+
+priv fn update_item(mut it: Item, m: Model) needs { Cocoa } {
+    let now = level(m.state, m.mac)
+    if it.shown != .Some(now) {
+        Cocoa.set_image(it.button, match now { .Idle => it.idle, .Running => it.running, .Tight => it.tight })
+        it.shown = .Some(now)
+    }
+    let text = string("taarof: ${headline(m.state)}")
+    Cocoa.set_tool_tip(it.button, text)
+    Cocoa.set_label(it.button, text)
+}
+
+priv fn string(text: str) -> Obj needs { Cocoa } {
+    provide { std.mem.Arena } { Cocoa.string_with(Cocoa.string_class(), std.ffi.CStr.from_str(text) ?? c"") }
+}
+
+priv fn icon(l: Level) -> Obj needs { Cocoa } {
+    let image = Cocoa.init_image(Cocoa.alloc(Cocoa.image()), Cocoa.encode(string(icon_svg(l)), UTF8))
+    Cocoa.set_template(image, true)
+    image
+}
+
+priv fn is_dark(app: Obj) -> bool needs { Cocoa } {
+    (Cocoa.utf8(Cocoa.name(Cocoa.appearance(app))) ?? "").contains("Dark")
+}
+
+/// The item belongs to another process, so a click on it also counts as a click elsewhere.
+priv fn mouse_is_on(button: Obj) -> bool needs { Cocoa } {
+    let .Some(window) = Cocoa.window(button) else { return false }
+    holds(Cocoa.frame(window), Cocoa.mouse(Cocoa.event()))
+}
+
+priv fn stop_monitor(monitor: Option<Obj>) needs { Cocoa } {
+    if monitor is .Some(it) { Cocoa.remove_monitor(Cocoa.event(), it) }
+}
+
+/// Where a panel of `w` by `h` goes, or `None` while the item is on no screen.
+/// The height of the screen the menu bar item is on, without the menu bar and the Dock.
+priv fn screen_height(button: Obj) -> Option<f32> needs { Cocoa } {
+    let .Some(window) = Cocoa.window(button) else { return .None }
+    let .Some(screen) = Cocoa.screen(window) else { return .None }
+    .Some(Cocoa.visible_frame(screen).size.height.to_f32())
+}
+
+priv fn under(button: Obj, w: f32, h: f32) -> Option<objc.CgPoint> needs { Cocoa } {
+    let .Some(window) = Cocoa.window(button) else { return .None }
+    let .Some(screen) = Cocoa.screen(window) else { return .None }
+    .Some(place(Cocoa.frame(window), Cocoa.visible_frame(screen), w.to_f64(), h.to_f64()))
+}
+
+/// `ui` keeps its windows to itself, so they are found by their title.
+priv fn window_named(app: Obj, title: str) -> Option<Obj> needs { Cocoa } {
+    let all = Cocoa.windows(app)
+    for i in 0..Cocoa.count(all) {
+        let window = Cocoa.object_at(all, i)
+        if (Cocoa.utf8(Cocoa.window_title(window)) ?? "") == title { return .Some(window) }
+    }
+    .None
+}
+
+/// The screens without the menu bar and the Dock, the one with the menu bar first.
+priv fn all_screens() -> Vec<objc.CgRect> needs { Cocoa } {
+    let all = Cocoa.screens(Cocoa.screen_class())
+    [Cocoa.visible_frame(Cocoa.object_at(all, i)) for i in 0..Cocoa.count(all)]
+}

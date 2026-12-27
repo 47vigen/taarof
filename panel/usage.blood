@@ -1,0 +1,113 @@
+/// Who uses the memory: the color of each project, the ring as it is now, and the last ten minutes.
+namespace panel
+
+/// So many projects have a color of their own at once. The rest share the gray of "other runs".
+const SLOTS: u64 = 8
+/// Every color, and the other runs on top.
+const LAYERS: u64 = 9
+const KEEP_MS: u64 = 600_000
+const EVERY_MS: u64 = 5000
+/// Samples further apart had something between them, such as sleep, that nobody measured.
+const PAUSE_MS: u64 = 20_000
+
+/// The color of a project, or `None` for one that came while all were taken.
+pub struct Paint { pub project: str, pub slot: Option<u64> }
+
+@derive(Eq)
+pub struct Part { pub project: str, pub mb: u64 }
+
+pub struct Sample { pub at_ms: u64, pub parts: Vec<Part> }
+
+/// What fills the ring: each color, the other runs, and everything else on the Mac.
+@derive(Eq)
+pub struct Split { pub slots: [u64; 8] = [0; 8], pub more: u64 = 0, pub rest: u64 = 0 }
+
+pub fn slot_of(paints: Vec<Paint>, project: str) -> Option<u64> {
+    for p in paints { if p.project == project { return p.slot } }
+    .None
+}
+
+priv fn by_project(runs: Vec<Run>) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    for r in runs {
+        if r.is_waiting() { continue }
+        if parts.find_index({ p => p.project == r.project }) is .Some(i) {
+            parts[i].mb = std.num.min(parts[i].mb + r.mb, MB_MAX)
+        } else {
+            parts.push(Part { project: r.project.clone(), mb: r.mb })
+        }
+    }
+    parts
+}
+
+/// Gives every project that started a color. It keeps that, also gray, until it is out of the chart too.
+pub fn Model.paint(mut m: Model) {
+    let running = by_project(m.state.runs)
+    for o in m.others { running.append_move(by_project(o.state.runs)) }
+    let known = m.history
+    m.paints.retain { p =>
+        running.any({ r => r.project == p.project }) || known.any({ s => s.parts.any({ it => it.project == p.project }) })
+    }
+    for r in running {
+        if m.paints.any({ p => p.project == r.project }) { continue }
+        let slot = free_slot(mut m.paints, running)
+        m.paints.push(Paint { project: r.project.clone(), slot })
+    }
+}
+
+/// The first color nobody has. When there is none, the one that an ended project still has in the chart.
+priv fn free_slot(mut paints: Vec<Paint>, running: Vec<Part>) -> Option<u64> {
+    for i in 0..SLOTS { if !paints.any({ p => p.slot == .Some(i) }) { return .Some(i) } }
+    for i in 0..paints.len() {
+        let ended = !running.any({ r => r.project == paints[i].project })
+        if ended && paints[i].slot is .Some(slot) {
+            paints[i].slot = .None
+            return .Some(slot)
+        }
+    }
+    .None
+}
+
+/// Always adds up to the used memory. The runs' own numbers can be larger, because the Mac counts what
+/// several processes share only once.
+pub fn split(runs: Vec<Run>, paints: Vec<Paint>, mac: Mac) -> Split {
+    let used = std.num.min(mac.used_mb, mac.total_mb)
+    let parts = by_project(runs)
+    let sum = parts.fold(0u64, { n, p => n + p.mb })
+    let s = Split { rest: used }
+    for p in parts {
+        let mb = if sum > used { p.mb * used / sum } else { p.mb }
+        if slot_of(paints, p.project) is .Some(i) { s.slots[i] += mb } else { s.more += mb }
+        s.rest -= mb
+    }
+    if sum > used {
+        // What the division left over is not another app.
+        s.rest = 0
+    }
+    s
+}
+
+/// Adds the present to the history, unless the last sample is too fresh.
+pub fn Model.remember(mut m: Model, now_ms: u64) {
+    let last = if m.history.is_empty() { 0 } else { m.history[m.history.len() - 1].at_ms }
+    if last > now_ms { m.history.clear() } else if last != 0 && now_ms - last < EVERY_MS { return }
+    m.history.retain { s => now_ms - s.at_ms <= KEEP_MS }
+    m.history.push(Sample { at_ms: now_ms, parts: by_project(m.state.runs) })
+}
+
+/// The layers of the chart at one moment, from the bottom.
+pub fn column(parts: Vec<Part>, paints: Vec<Paint>) -> [u64; 9] {
+    let c: [u64; 9] = [0; 9]
+    for p in parts { c[slot_of(paints, p.project) ?? SLOTS] += p.mb }
+    c
+}
+
+/// The highest the chart has to reach: the most the runs had together, and at least `room`.
+pub fn peak(history: Vec<Sample>, room: u64) -> u64 {
+    let top = room
+    for s in history { top = std.num.max(top, s.parts.fold(0u64, { n, p => n + p.mb })) }
+    top
+}
+
+/// A share too small to see is drawn as `least`. It grows into that, so that nothing jumps.
+pub fn at_least(share: f32, least: f32) -> f32 { std.f32.max(share, std.f32.min(share * 8.0, least)) }

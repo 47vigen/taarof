@@ -1,0 +1,14 @@
+{
+  "name": "Python and its project tools",
+  "programs": ["python", "python3", "uv", "poetry", "pdm", "hatch", "pipenv"],
+  "links": ["uv", "poetry", "pdm", "hatch", "pipenv"],
+  "in_front": ["python", "python3"],
+  "heavy": ["pytest", "unittest", "test", "tox", "nox", "mypy", "pyright"],
+  "light": ["--version", "--help"],
+  "packages": ["add", "install", "sync", "lock", "remove", "pip", "tool", "update"],
+  "installs": ["add", "install", "sync", "remove"],
+  "examples": {
+    "heavy": ["python -m pytest tests/unit", "python3 -m unittest", "uv run pytest -q", "poetry run pytest", "hatch test", "python manage.py test", "uv run mypy ."],
+    "light": ["python app.py", "uv add pytest", "uv sync", "uv pip install pytest", "poetry install", "python -m http.server", "python -m pip install pytest"]
+  }
+}

@@ -1,0 +1,126 @@
+/// The ring and the chart. Both are triangles: the ends of a stroked arc are rough on a display without Retina.
+namespace panel
+
+/// Between two segments of the ring, and between two layers of the chart.
+const GAP_RING: f32 = 2.0
+const GAP_LAYER: f32 = 1.0
+/// The shortest segment that still shows, in points along the ring.
+const SEGMENT_MIN: f32 = 3.0
+/// Each bit of an arc, in radians. The corners between them stay far below a pixel.
+const ARC_STEP: f32 = 0.09
+const PLOT: f32 = 54.0
+const PLOT_WIDE: f32 = 372.0
+const DASH: f32 = 4.0
+
+/// A shape of four corners that goes on from the last one and into the next one, so the sides they share are hard
+/// and only the outside is smooth. `first` and `last` make the side at that end an outside too.
+priv fn patch(mut v: ui.View<Msg>, p: [ui.canvas.Pt; 4], ink: ui.Color, first: bool, last: bool) {
+    let near = if first { 0u32 } else { ui.engine.TRI_SHARP_CA }
+    let far = if last { 0u32 } else { ui.engine.TRI_SHARP_BC }
+    v.tri(ui.engine.tri_inst(p[0].x, p[0].y, p[1].x, p[1].y, p[2].x, p[2].y, ink, ink, ink, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_CA | far))
+    v.tri(ui.engine.tri_inst(p[0].x, p[0].y, p[2].x, p[2].y, p[3].x, p[3].y, ink, ink, ink, 1.0, ui.engine.NO_CLIP, ui.engine.TRI_SHARP_AB | near))
+}
+
+/// The ring from `from` to `to`, in radians clockwise from the top, without half the gap at each end.
+/// A whole ring has no gap.
+priv fn segment(mut v: ui.View<Msg>, size: f32, width: f32, from: f32, to: f32, ink: ui.Color) {
+    let r = size / 2.0
+    let turn = to - from
+    let whole = turn >= std.f32.TAU
+    let gap: f32 = if whole { 0.0 } else { GAP_RING / 2.0 }
+    // The same distance is a wider angle inside, which makes the gap as wide there as outside.
+    let trim = [std.f32.asin(gap / r), std.f32.asin(gap / (r - width))]
+    if turn <= 2.0 * trim[1] { return }
+    let steps = (turn / ARC_STEP).to_u64() + 1
+    for i in 0..steps {
+        let p = [ui.canvas.Pt.new(r, r); 4]
+        for k in 0..4u64 {
+            let side = k / 2
+            let far = if side == 0 { r } else { r - width }
+            // Outside from here to the next step, then back on the inside.
+            let step = if k == 1 || k == 2 { i + 1 } else { i }
+            let angle = from + trim[side] + (turn - 2.0 * trim[side]) * step.to_f32() / steps.to_f32()
+            p[k] = ui.canvas.Pt.new(r + far * std.f32.sin(angle), r - far * std.f32.cos(angle))
+        }
+        patch(mut v, p, ink, i == 0 && !whole, i + 1 == steps && !whole)
+    }
+}
+
+/// How large a ring and the words in it are.
+@derive(Copy)
+priv struct RingSize { size: f32, width: f32, number: f32, words: f32 }
+
+/// The memory of a Mac: the runs by color, everything else in gray, the rest faint, and what is free in the middle.
+priv fn ring(mut v: ui.View<Msg>, s: Split, mac: Mac, z: RingSize, c: Ink) {
+    let total = std.num.max(mac.total_mb, 1).to_f32()
+    let least = (SEGMENT_MIN + GAP_RING) / (std.f32.TAU * (z.size - z.width) / 2.0)
+    let side = ui.Sizing.Fixed { pt: z.size }
+    v.stack("ring", ui.Box { w: side, h: side }) { mut v =>
+        let at: f32 = 0.0
+        for i in 0..LAYERS {
+            let mb = if i < SLOTS { s.slots[i] } else { s.more }
+            let turn = std.f32.TAU * at_least(v.spring("segment $i", mb.to_f32() / total, motion.SNAP), least)
+            let end = std.f32.min(at + turn, std.f32.TAU)
+            segment(mut v, z.size, z.width, at, end, c.data[i])
+            at = end
+        }
+        let used = std.f32.TAU * v.spring("used", (mac.total_mb - mac.free_mb()).to_f32() / total, motion.SNAP)
+        if used > at {
+            segment(mut v, z.size, z.width, at, used, c.rest)
+            at = used
+        }
+        segment(mut v, z.size, z.width, at, std.f32.TAU, c.cell)
+        v.col("middle", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+            if mac.total_mb > 0 {
+                line(mut v, "free", free_memory(mac), .Fill, z.number, ui.FACE_SEMIBOLD, .Center, if mac.is_tight() { c.warn } else { c.text })
+                line(mut v, "unit", "GB free", .Fill, z.words, ui.FACE_REGULAR, .Center, c.muted)
+            }
+        }
+        v.describe_image("Memory: ${free_memory(mac)} of ${gb(mac.total_mb)} GB free")
+    }
+}
+
+/// A quiet dashed line from `from` to `to`.
+priv fn dashes(mut v: ui.View<Msg>, from: f32, to: f32, y: f32, ink: ui.Color) {
+    let x = from
+    while x < to {
+        let end = std.f32.min(x + DASH, to)
+        patch(mut v, [ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(end, y), ui.canvas.Pt.new(end, y + 1.0), ui.canvas.Pt.new(x, y + 1.0)], ink, true, true)
+        x += 2.0 * DASH
+    }
+}
+
+/// Thin layers lie close together, or the gaps would take most of them away.
+priv fn layer_gap(h: f32) -> f32 { ui.clamp01((h - 2.0) / 2.0) * GAP_LAYER }
+
+/// The memory of the runs over the last ten minutes, stacked, under a dashed line for the room there is for runs.
+priv fn plot(mut v: ui.View<Msg>, m: Model, room: u64, c: Ink) {
+    v.stack("plot", ui.Box { h: .Fixed { pt: PLOT } }) { mut v =>
+        let top = std.f32.max(v.spring("top", peak(m.history, room).to_f32(), motion.SNAP), 1.0)
+        let scale = (PLOT - 1.0) / top
+        for i in 1..std.num.max(m.history.len(), 1) {
+            let (before, after) = (m.history[i - 1].at_ms, m.history[i].at_ms)
+            if after - before > PAUSE_MS { continue }
+            let now = m.history[m.history.len() - 1].at_ms
+            let x0 = PLOT_WIDE * (1.0 - (now - before).to_f32() / KEEP_MS.to_f32())
+            let x1 = PLOT_WIDE * (1.0 - (now - after).to_f32() / KEEP_MS.to_f32())
+            let (left, right) = (column(m.history[i - 1].parts, m.paints), column(m.history[i].parts, m.paints))
+            let (y0, y1) = (PLOT - 1.0, PLOT - 1.0)
+            for k in 0..LAYERS {
+                if left[k] + right[k] == 0 { continue }
+                let (h0, h1) = (left[k].to_f32() * scale, right[k].to_f32() * scale)
+                patch(mut v, [
+                    ui.canvas.Pt.new(x0, y0 - h0 + layer_gap(h0))
+                    ui.canvas.Pt.new(x1, y1 - h1 + layer_gap(h1))
+                    ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x0, y0)
+                ], c.data[k], false, false)
+                y0 -= h0
+                y1 -= h1
+            }
+        }
+        dashes(mut v, 0.0, PLOT_WIDE, std.f32.floor(PLOT - 1.0 - room.to_f32() * scale), c.dash)
+        v.col("ground", ui.Box { h: .Fill, justify: .End }) { mut v => hairline(mut v, "line", c) }
+        let runs = by_project(m.state.runs).fold(0u64, { n, p => n + p.mb })
+        v.describe_image("Memory of the runs in the last ten minutes. Now ${gb(runs)} GB, with room for ${gb(room)} GB")
+    }
+}

@@ -1,0 +1,33 @@
+/// Ends a run with everything it started.
+namespace taarof
+
+const GRACE_MS: u64 = 5_000
+
+@derive(Copy)
+priv struct Process { pid: i32, started: u64 }
+
+/// A run on its way out. Its processes are remembered, because one whose parent went first is no longer below it.
+pub struct Stop { priv all: Vec<Process>, priv clock: std.time.Timer }
+
+pub fn begin_stop(root: i32) -> Stop needs { machine.Sys, std.sys.Clock } {
+    let s = Stop { all: [], clock: std.time.Timer.start() }
+    for pid in machine.tree(root) { s.all.push(Process { pid, started: machine.started(pid) }) }
+    for p in s.all { machine.send_signal(p.pid, std.sys.Signal.Term.number()) }
+    s
+}
+
+priv fn Stop.is_left(p: Process) -> bool needs { machine.Sys } { p.started != 0 && machine.started(p.pid) == p.started }
+
+/// Kills what did not leave in time. True once nothing is left.
+pub fn Stop.is_done(s: Stop) -> bool needs { machine.Sys, std.sys.Clock } {
+    let done = true
+    for p in s.all {
+        if !Stop.is_left(p) { continue }
+        done = false
+        if s.clock.elapsed_ms() < GRACE_MS { continue }
+        for below in machine.tree(p.pid) { machine.send_signal(below, KILL) }
+    }
+    done
+}
+
+const KILL: i32 = 9

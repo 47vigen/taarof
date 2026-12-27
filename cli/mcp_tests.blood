@@ -1,0 +1,16 @@
+namespace taarof
+
+test "speaks enough MCP for an agent" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, machine.Sys } {
+        std.sys.Env.Test.set("TAAROF_HOME", "/h")
+        let hello = answer("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}") ?? ""
+        assert hello.contains("\"id\":1") && hello.contains("\"protocolVersion\":\"2025-03-26\"")
+        assert answer("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") is .None
+        let tools = answer("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/list\"}") ?? ""
+        assert std.json.Value.parse(tools)?.get("result")?.get("tools")?.len() == 3 && tools.contains("\"id\":\"a\"")
+        let none = answer("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"kill\",\"arguments\":{\"id\":\"../x\"}}}") ?? ""
+        assert none.contains("\"isError\":true")
+        assert (answer("nonsense") ?? "").contains("-32700")
+        assert (answer("{\"id\":3,\"method\":\"x\"}") ?? "").contains("-32601")
+    }
+}

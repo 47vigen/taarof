@@ -1,0 +1,95 @@
+namespace panel
+
+const MIN: u64 = 60_000
+
+priv fn run_of(project: str, mb: u64) -> Run { Run { id: project.clone(), project: project.clone(), state: "running", mb } }
+
+priv fn slot(m: Model, project: str) -> Option<u64> { slot_of(m.paints, project) }
+
+test "a project keeps its color while others come and go, in this order: blue, orange, green" {
+    let m = Model { state: State { runs: [run_of("shop", 1), run_of("web", 1)] } }
+    m.paint()
+    assert slot(m, "shop") == .Some(0) && slot(m, "web") == .Some(1)
+    m.state.runs = [run_of("web", 1), run_of("api", 1)]
+    m.paint()
+    assert slot(m, "web") == .Some(1) && slot(m, "api") == .Some(0) && slot(m, "shop") == .None
+}
+
+test "a project has the same color on every Mac" {
+    let m = Model { state: State { runs: [run_of("shop", 1)] }, others: [Other { host: "studio", state: State { runs: [run_of("web", 1), run_of("shop", 1)] } }] }
+    m.paint()
+    assert m.paints.len() == 2 && slot(m, "shop") == .Some(0) && slot(m, "web") == .Some(1)
+}
+
+test "a color still in the chart goes to somebody else only when no other is left" {
+    let m = Model { state: State { runs: [run_of("old", 5)] } }
+    m.remember(1000)
+    m.paint()
+    m.state.runs = []
+    for i in 0..8u64 {
+        m.state.runs.push(run_of("p$i", 1))
+        m.paint()
+        assert slot(m, "p$i") == .Some((i + 1) % 8)
+        assert slot(m, "old") == if i < 7 { .Some(0) } else { .None }
+    }
+}
+
+test "the ninth project at once is gray, and stays gray for as long as it runs" {
+    let m = Model {}
+    for i in 0..9u64 { m.state.runs.push(run_of("p$i", 100)) }
+    m.paint()
+    assert slot(m, "p7") == .Some(7) && slot(m, "p8") == .None
+    m.state.runs = [run_of("p8", 100)]
+    m.paint()
+    assert slot(m, "p8") == .None && m.paints.len() == 1
+    let s = split(m.state.runs, m.paints, Mac { total_mb: 1000, used_mb: 400 })
+    assert s.more == 100 && s.rest == 300
+}
+
+test "a waiting run has neither a color nor a share" {
+    let m = Model { state: State { runs: [Run { id: "1", project: "ios", state: "waiting", mb: 50 }] } }
+    m.paint()
+    m.remember(1000)
+    assert m.paints.is_empty() && m.history[0].parts.is_empty()
+    assert split(m.state.runs, m.paints, Mac { total_mb: 1000, used_mb: 400 }).rest == 400
+}
+
+test "the ring adds up to the used memory, also when the runs' own numbers are larger" {
+    let paints: Vec<Paint> = [Paint { project: "shop", slot: .Some(0) }, Paint { project: "web", slot: .Some(1) }]
+    let runs: Vec<Run> = [run_of("shop", 200), run_of("web", 100), run_of("shop", 100)]
+    let calm = split(runs, paints, Mac { total_mb: 1000, used_mb: 600 })
+    assert calm.slots[0] == 300 && calm.slots[1] == 100 && calm.rest == 200 && calm.more == 0
+    let over = split(runs, paints, Mac { total_mb: 1000, used_mb: 200 })
+    assert over.slots[0] == 150 && over.slots[1] == 50 && over.rest == 0
+    assert split(runs, paints, Mac {}) == Split {}
+    let huge = split([run_of("shop", MB_MAX), run_of("shop", MB_MAX), run_of("web", MB_MAX)], paints, Mac { total_mb: MB_MAX, used_mb: MB_MAX })
+    assert huge.slots[0] + huge.slots[1] + huge.rest == MB_MAX && huge.slots[0] == huge.slots[1]
+}
+
+test "the history has a sample about every five seconds and forgets after ten minutes" {
+    let m = Model { state: State { runs: [run_of("shop", 5), run_of("shop", 6)] } }
+    for s in 0..1000u64 { m.remember(s * 1000 + 1) }
+    assert m.history.len() == 121
+    assert m.history[120].at_ms == 995_001 && m.history[0].at_ms == 395_001
+    assert m.history[0].parts.len() == 1 && m.history[0].parts[0].mb == 11
+}
+
+test "a clock that was set back starts a new history" {
+    let m = Model {}
+    m.remember(10 * MIN)
+    m.remember(5 * MIN)
+    assert m.history.len() == 1 && m.history[0].at_ms == 5 * MIN
+}
+
+test "one chart column holds every color, the gray ones on top" {
+    let paints: Vec<Paint> = [Paint { project: "web", slot: .Some(1) }, Paint { project: "shop", slot: .Some(0) }, Paint { project: "ninth", slot: .None }]
+    let s = Sample { at_ms: 0, parts: [Part { project: "web", mb: 2 }, Part { project: "gone", mb: 5 }, Part { project: "ninth", mb: 7 }, Part { project: "shop", mb: 1 }] }
+    let c = column(s.parts, paints)
+    assert c[0] == 1 && c[1] == 2 && c[8] == 12
+    assert peak([Sample { at_ms: 0, parts: [] }, s], 10) == 15 && peak([], 10) == 10
+}
+
+test "small segments stay visible and the others keep their size" {
+    assert at_least(0.0, 0.1) == 0.0 && at_least(0.5, 0.1) == 0.5
+    assert at_least(0.05, 0.1) == 0.1 && at_least(0.001, 0.1) < 0.02
+}

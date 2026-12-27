@@ -1,0 +1,333 @@
+/// What the open panel looks like.
+namespace panel
+
+const WIDTH: f32 = 404.0
+const PAD: f32 = 16.0
+const TITLE: f32 = 42.0
+/// A longer name of a Mac is cut, so that what it does still shows.
+const NAME_MAX: f32 = 130.0
+/// Above the chart, the words over and under its plot, and the room below.
+const CHART: f32 = 14.0 + 20.0 + PLOT + 18.0 + 8.0
+const HERE_RING: RingSize = RingSize { size: 112.0, width: 14.0, number: 26.0, words: 11.0 }
+const THERE_RING: RingSize = RingSize { size: 56.0, width: 6.0, number: 13.0, words: 8.0 }
+/// This Mac without its runs, and another one.
+const HERE: f32 = TITLE + 112.0 + CHART
+const THERE: f32 = TITLE + 56.0 + 14.0
+const ROW: f32 = 46.0
+const LIST_PAD: f32 = 6.0
+/// A list that is cut ends below the name of a run, which shows that there is more to scroll to.
+const PEEK: f32 = 24.0
+const PANEL_MAX: f32 = 780.0
+const FOOTER: f32 = 40.0
+const FOOTER_LINE: f32 = 16.0
+const BAR: f32 = 112.0
+const NUMBERS: f32 = 76.0
+/// Two lines of small text.
+const WHY_MAX: f32 = 26.0
+const GAP: f32 = 8.0
+const MARK: f32 = 8.0
+const TRACK: f32 = 6.0
+const BUTTON_PAD: f32 = 8.0
+const KILL: f32 = 36.0
+const KILL_TALL: f32 = 26.0
+/// shortcut: a Mac with more cores shows its first 24, switch the bar to a scale when one matters.
+const CELLS_MAX: u64 = 24
+
+/// The colors of the projects, in the order they are given out, and the gray of the other runs.
+const DATA_LIGHT: [u32; 9] = [0x257DE0, 0xF47230, 0x00B894, 0xF2A600, 0xEE7FAC, 0x008A17, 0x6A4CE2, 0xEC4647, 0x6E6E73]
+const DATA_DARK: [u32; 9] = [0x338CED, 0xE76624, 0x00A888, 0xD28E05, 0xE24D8B, 0x0AAC23, 0x9887EF, 0xEB6263, 0xB0B0B6]
+
+@derive(Eq)
+pub enum Msg { Close, Quit, Kill { who: Target }, Switch { mac: str }, Handle(Handling) }
+
+/// `cell` is what is free or not used, `rest` the memory of everything that is not a run, `low` the bar of storage that
+/// runs out. No text has a color of `data`.
+priv struct Ink {
+    text: ui.Color, muted: ui.Color, warn: ui.Color, line: ui.Color, cell: ui.Color, alarm: ui.Color
+    /// How much of its color a cell has for a worker that may still start.
+    half: f32, dash: ui.Color, hover: ui.Color, rest: ui.Color, low: ui.Color, data: [ui.Color; 9]
+}
+
+/// Text is opaque so that its contrast does not depend on what is behind the glass. `ui` mixes the
+/// see-through colors in linear light: dark on light needs a much higher alpha than light on dark.
+priv fn ink(dark: bool) -> Ink {
+    let data: [ui.Color; 9] = [ui.Color.clear(); 9]
+    for i in 0..LAYERS { data[i] = ui.Color.from_rgb(if dark { DATA_DARK[i] } else { DATA_LIGHT[i] }, 1.0) }
+    if dark {
+        Ink {
+            text: ui.Color.from_rgb(0xF2F2F4, 1.0), muted: ui.Color.from_rgb(0xADADB3, 1.0), warn: ui.Color.from_rgb(0xFFB340, 1.0)
+            line: ui.Color.from_rgb(0xFFFFFF, 0.006), cell: ui.Color.from_rgb(0xFFFFFF, 0.005), alarm: ui.Color.from_rgb(0xFFB340, 0.06)
+            half: 0.35, dash: ui.Color.from_rgb(0xFFFFFF, 0.1), hover: ui.Color.from_rgb(0xFFFFFF, 0.01), rest: ui.Color.from_rgb(0x7A7A80, 1.0), low: data[3], data
+        }
+    } else {
+        Ink {
+            text: ui.Color.from_rgb(0x1D1D1F, 1.0), muted: ui.Color.from_rgb(0x58585D, 1.0), warn: ui.Color.from_rgb(0xB25000, 1.0)
+            line: ui.Color.from_rgb(0x000000, 0.12), cell: ui.Color.from_rgb(0x000000, 0.09), alarm: ui.Color.from_rgb(0xB25000, 0.18)
+            half: 0.7, dash: ui.Color.from_rgb(0x000000, 0.45), hover: ui.Color.from_rgb(0x000000, 0.14), rest: ui.Color.from_rgb(0xB4B4B8, 1.0), low: data[3], data
+        }
+    }
+}
+
+/// How tall a list of `rows` runs is when at most `most` of them show in full.
+pub fn list_height(rows: u64, most: u64) -> f32 {
+    if rows == 0 { 0.0 }
+    else if rows <= most { rows.to_f32() * ROW + 2.0 * LIST_PAD }
+    else { LIST_PAD + most.to_f32() * ROW + PEEK }
+}
+
+/// How many runs each Mac may show in full when all lists together get `room`. The longest lists give way first.
+pub fn most_rows(rows: [u64], room: f32) -> u64 {
+    let most: u64 = 12
+    loop {
+        let tall: f32 = 0.0
+        for n in rows { tall += list_height(n, most) }
+        if tall <= room || most == 1 { break most }
+        most -= 1
+    }
+}
+
+/// How many runs each Mac shows in full, and how tall everything over the footer is with that. A Mac that cannot be
+/// reached is only its name.
+priv fn Model.body(m: Model) -> (u64, f32) {
+    let rows: Vec<u64> = [m.state.runs.len()]
+    let tall = HERE + 1.0
+    for o in m.others {
+        rows.push(o.state.runs.len())
+        tall += if o.reach is .Live { THERE + 1.0 } else { TITLE + 1.0 }
+    }
+    for n in rows { if n > 0 { tall += 1.0 } }
+    let most = most_rows(rows, m.tallest - FOOTER - FOOTER_LINE - tall)
+    for n in rows { tall += list_height(n, most) }
+    (most, tall)
+}
+
+priv fn Model.footer(m: Model) -> f32 { if m.state.outside.is_empty() { FOOTER } else { FOOTER + FOOTER_LINE } }
+
+pub fn height(m: Model) -> f32 { std.f32.min(m.body().1 + m.footer(), m.tallest) }
+
+/// One line of text; what does not fit ends in `…`.
+priv fn line(mut v: ui.View<Msg>, key: str, text: str, w: ui.Sizing, size: f32, face: u8, align: ui.TextAlign, color: ui.Color) {
+    let style = v.style(ui.Style { font: ui.Font.aligned(size, face, align), color: .Some(color) })
+    v.text_box(key, text, w, .Fixed { pt: size + 5.0 }, style)
+}
+
+priv fn hairline(mut v: ui.View<Msg>, key: str, c: Ink) {
+    let style = v.style(ui.Style { bg: .Some(c.line) })
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style })
+}
+
+pub fn draw(m: Model, mut v: ui.View<Msg>) {
+    let c = ink(m.dark)
+    let (most, tall) = m.body()
+    v.key(.Escape, ui.Mods {}, .Close)
+    v.col("panel", ui.Box { h: .Fill }) { mut v =>
+        v.scroll("macs", ui.Box { h: .Fixed { pt: std.f32.min(tall, m.tallest - m.footer()) } }) { mut v =>
+            v.col("here", ui.Box {}) { mut v =>
+                title(mut v, m, "", if m.others.is_empty() { "" } else { "This Mac" }, headline(m.state), c)
+                here(mut v, m, c)
+                list(mut v, m, "", m.state.runs, m.mac.cores, most, c)
+            }
+            for o in m.others {
+                v.col("at ${o.host}", ui.Box {}) { mut v =>
+                    let about = match o.reach { .Live => headline(o.state), .Connecting => "Connecting", .Lost => "Not reachable" }
+                    title(mut v, m, o.host, o.host, about, c)
+                    if o.reach is .Live { there(mut v, m, o, c) }
+                    list(mut v, m, o.host, o.state.runs, o.mac.cores, most, c)
+                }
+            }
+        }
+        footer(mut v, m.state, c)
+    }
+}
+
+/// The name of a Mac, what it does, and the switch for its card on the desktop.
+priv fn title(mut v: ui.View<Msg>, m: Model, mac: str, name: str, about: str, c: Ink) {
+    v.row("title", ui.Box { h: .Fixed { pt: TITLE }, pad: ui.Insets { left: PAD, right: PAD - BUTTON_PAD }, gap: GAP, align: .Center }) { mut v =>
+        if name == "" {
+            line(mut v, "about", about, .Fill, 14.0, ui.FACE_SEMIBOLD, .Left, c.text)
+        } else {
+            v.col("name", ui.Box { w: .Hug, max_w: NAME_MAX }) { mut v => line(mut v, "name", name, .Hug, 14.0, ui.FACE_SEMIBOLD, .Left, c.text) }
+            line(mut v, "about", about, .Fill, 12.0, ui.FACE_REGULAR, .Left, c.muted)
+        }
+        let on = m.has_card(mac)
+        v.button_styled("card", if on { "Hide from desktop" } else { "Show on desktop" }, v.style(quiet(c)), .Switch { mac: mac.clone() })
+        v.describe(0, if name == "" { "This Mac" } else { name })
+    }
+}
+
+/// This Mac: the ring, CPU and storage beside it, and the last ten minutes.
+priv fn here(mut v: ui.View<Msg>, m: Model, c: Ink) {
+    let s = split(m.state.runs, m.paints, m.mac)
+    let room = m.mac.total_mb - s.rest
+    v.row("now", ui.Box { pad: ui.Insets.xy(PAD, 0.0), gap: 22.0, align: .Center }) { mut v =>
+        ring(mut v, s, m.mac, HERE_RING, c)
+        v.col("beside", ui.Box { gap: 12.0 }) { mut v =>
+            meters(mut v, m.mac, WIDTH - 2.0 * PAD - HERE_RING.size - 22.0, c)
+            v.col("grays", ui.Box { gap: 2.0 }) { mut v =>
+                key_line(mut v, "rest", "Other apps", s.rest, c.rest, c)
+                if s.more > 0 { key_line(mut v, "more", "Other runs", s.more, c.data[SLOTS], c) }
+            }
+        }
+    }
+    v.col("chart", ui.Box { h: .Fixed { pt: CHART }, pad: ui.Insets { left: PAD, right: PAD, top: 14.0 } }) { mut v =>
+        v.row("room", ui.Box { h: .Fixed { pt: 20.0 }, gap: 6.0 }) { mut v =>
+            v.col("dash", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 16.0 } }) { mut v => dashes(mut v, 0.0, 20.0, 8.0, c.dash) }
+            line(mut v, "words", "Room for runs", .Hug, 11.0, ui.FACE_REGULAR, .Left, c.muted)
+            line(mut v, "value", "${gb(room)} GB", .Fill, 11.0, ui.FACE_MEDIUM, .Left, c.text)
+        }
+        plot(mut v, m, room, c)
+        v.row("time", ui.Box { pad: ui.Insets { top: 2.0 } }) { mut v =>
+            line(mut v, "from", "10 min ago", .Fill, 11.0, ui.FACE_REGULAR, .Left, c.muted)
+            line(mut v, "to", "now", .Fill, 11.0, ui.FACE_REGULAR, .Right, c.muted)
+        }
+    }
+}
+
+/// Another Mac: the same, smaller, without the ten minutes.
+priv fn there(mut v: ui.View<Msg>, m: Model, o: Other, c: Ink) {
+    v.row("now", ui.Box { h: .Fixed { pt: THERE - TITLE }, pad: ui.Insets { left: PAD, right: PAD, bottom: 14.0 }, gap: 16.0, align: .Center }) { mut v =>
+        ring(mut v, split(o.state.runs, m.paints, o.mac), o.mac, THERE_RING, c)
+        meters(mut v, o.mac, (WIDTH - 2.0 * PAD - THERE_RING.size - 2.0 * 16.0) / 2.0, c)
+    }
+}
+
+/// CPU, and storage from a Mac that tells it, each `w` wide.
+priv fn meters(mut v: ui.View<Msg>, mac: Mac, w: f32, c: Ink) {
+    meter(mut v, "cpu", "CPU", "${mac.cpu_pct}%", mac.cpu_pct.to_f32() / 100.0, false, w, c)
+    if mac.has_storage() {
+        let s = mac.storage()
+        let used = (s.total_mb - std.num.min(s.free_mb, s.total_mb)).to_f32() / s.total_mb.to_f32()
+        meter(mut v, "storage", if s.is_low() { "Storage low" } else { "Storage" }, "${disk(s.free_mb)} free", used, s.is_low(), w, c)
+    }
+}
+
+priv fn meter(mut v: ui.View<Msg>, key: str, label: str, value: str, share: f32, low: bool, w: f32, c: Ink) {
+    v.col(key, ui.Box { w: .Fixed { pt: w }, gap: 4.0 }) { mut v =>
+        v.row("words", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            if low { warning(mut v, c) }
+            line(mut v, "label", label, .Fill, 12.0, ui.FACE_REGULAR, .Left, c.muted)
+            line(mut v, "value", value, .Hug, 12.0, ui.FACE_MEDIUM, .Right, c.text)
+        }
+        v.row("track", ui.Box { h: .Fixed { pt: TRACK }, style: v.style(ui.Style { bg: .Some(c.cell), radius: TRACK / 2.0 }) }) { mut v =>
+            let full = std.f32.max(v.spring("full", ui.clamp01(share), motion.SNAP) * w, TRACK)
+            v.rect("full", ui.Box { w: .Fixed { pt: full }, h: .Fill, style: v.style(ui.Style { bg: .Some(if low { c.low } else { c.data[0] }), radius: TRACK / 2.0 }) })
+        }
+    }
+}
+
+priv fn warning(mut v: ui.View<Msg>, c: Ink) {
+    v.system_symbol("sign", "exclamationmark.triangle.fill", 13.0, 11.0, 0, .Color { color: c.warn })
+}
+
+priv fn mark(mut v: ui.View<Msg>, color: ui.Color) {
+    v.rect("mark", ui.Box { w: .Fixed { pt: MARK }, h: .Fixed { pt: MARK }, style: v.style(ui.Style { bg: .Some(color), radius: 2.0 }) })
+}
+
+/// What a gray of the ring stands for.
+priv fn key_line(mut v: ui.View<Msg>, key: str, label: str, mb: u64, color: ui.Color, c: Ink) {
+    v.row(key, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        mark(mut v, color)
+        line(mut v, "label", label, .Hug, 11.0, ui.FACE_REGULAR, .Left, c.muted)
+        line(mut v, "value", "${gb(mb)} GB", .Fill, 11.0, ui.FACE_MEDIUM, .Left, c.text)
+    }
+}
+
+priv fn card_figure(mut v: ui.View<Msg>, key: str, label: str, value: str, low: bool, align: ui.TextAlign, c: Ink) {
+    v.col(key, ui.Box {}) { mut v =>
+        v.row("words", ui.Box { gap: 3.0, align: .Center, justify: if align is .Right { .End } else { .Start } }) { mut v =>
+            if low { warning(mut v, c) }
+            line(mut v, "label", label, .Hug, 10.0, ui.FACE_REGULAR, align, c.muted)
+        }
+        line(mut v, "value", value, .Fill, 12.0, ui.FACE_MEDIUM, align, c.text)
+    }
+}
+
+/// The runs of one Mac between two hairlines.
+priv fn list(mut v: ui.View<Msg>, m: Model, host: str, runs: Vec<Run>, cores: u64, most: u64, c: Ink) {
+    if !runs.is_empty() {
+        hairline(mut v, "above", c)
+        v.scroll("runs", ui.Box { h: .Fixed { pt: list_height(runs.len(), most) }, pad: ui.Insets.xy(0.0, LIST_PAD) }) { mut v =>
+            for r in runs { run_row(mut v, m, host, r, cores, c) }
+        }
+    }
+    hairline(mut v, "below", c)
+}
+
+priv fn run_row(mut v: ui.View<Msg>, m: Model, host: str, r: Run, cores: u64, c: Ink) {
+    v.row(r.id, ui.Box { h: .Fixed { pt: ROW }, pad: ui.Insets.xy(PAD, 0.0), gap: GAP, align: .Center }) { mut v =>
+        let who = Target { host: host.clone(), id: r.id.clone() }
+        let stopping = r.state == "stopping" || m.stopping.contains(who)
+        let working = !stopping && !r.is_waiting()
+        let color = if r.is_waiting() { c.cell } else { c.data[slot_of(m.paints, r.project) ?? SLOTS] }
+        mark(mut v, color)
+        v.col("name", ui.Box {}) { mut v =>
+            line(mut v, "project", r.project, .Fill, 13.0, ui.FACE_MEDIUM, .Left, if working { c.text } else { c.muted })
+            line(mut v, "command", r.command, .Fill, 11.0, ui.FACE_REGULAR, .Left, c.muted)
+        }
+        if working && r.elastic { bar(mut v, r, cores, color, c) }
+        if r.is_waiting() && !stopping { why(mut v, r.why(), c) }
+        if !stopping && r.can_stop() { kill_button(mut v, r, m.is_armed(who), move who, c) }
+        v.col("end", ui.Box { w: .Fixed { pt: NUMBERS } }) { mut v =>
+            if !working {
+                line(mut v, "state", if stopping { "Stopping" } else { "Waiting" }, .Fill, 12.0, ui.FACE_REGULAR, .Right, c.muted)
+            } else if r.elastic {
+                line(mut v, "workers", workers(r), .Fill, 12.0, ui.FACE_MEDIUM, .Right, c.text)
+            }
+            if stopping || working { line(mut v, "memory", "${gb(r.mb)} GB", .Fill, 11.0, ui.FACE_REGULAR, .Right, c.muted) }
+        }
+    }
+}
+
+/// Why a run waits, where the others have their bar.
+priv fn why(mut v: ui.View<Msg>, note: str, c: Ink) {
+    v.col("why", ui.Box { w: .Fixed { pt: BAR }, max_h: WHY_MAX, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let style = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+        v.text_box("note", note, .Fill, .Hug, style)
+    }
+}
+
+/// Quiet until the pointer is on it.
+priv fn quiet(c: Ink) -> ui.Style {
+    ui.Style {
+        font: ui.Font.aligned(11.0, ui.FACE_MEDIUM, .Center), color: .Some(c.muted), hover_color: .Some(c.text)
+        radius: 6.0, pad: ui.Insets.xy(BUTTON_PAD, 4.0), bg: .Some(ui.Color.clear()), hover_bg: .Some(c.hover)
+    }
+}
+
+priv fn kill_button(mut v: ui.View<Msg>, r: Run, armed: bool, move who: Target, c: Ink) {
+    let calm = ui.Style { pad: ui.Insets.xy(6.0, 4.0), ..quiet(c) }
+    let style = v.style(if armed {
+        ui.Style { color: .Some(c.warn), hover_color: .Some(c.warn), bg: .Some(c.alarm), hover_bg: .Some(c.alarm), ..calm }
+    } else { calm })
+    v.button_box("kill", if armed { "Kill?" } else { "Kill" }, .Fixed { pt: KILL }, .Fixed { pt: KILL_TALL }, style, .Kill { who })
+    v.describe(0, "${r.command} in ${r.project}")
+}
+
+/// One cell for each core of the Mac: lit for a worker at work, faint for one that may still start.
+priv fn bar(mut v: ui.View<Msg>, r: Run, cores: u64, color: ui.Color, c: Ink) {
+    let cells = std.num.clamp(cores, 1, CELLS_MAX)
+    let live = v.spring("live", std.num.min(r.live, cells).to_f32(), motion.DRIFT)
+    let limit = v.spring("limit", std.num.min(r.limit, cells).to_f32(), motion.DRIFT)
+    let gap: f32 = if cells > 14 { 2.0 } else { 3.0 }
+    let w = (BAR - (cells - 1).to_f32() * gap) / cells.to_f32()
+    v.row("bar", ui.Box { w: .Fixed { pt: BAR }, h: .Fixed { pt: 16.0 }, gap }) { mut v =>
+        for i in 0..cells {
+            let faint = ui.Color.mix_srgb(c.cell, color.with_alpha(c.half), ui.clamp01(limit - i.to_f32()))
+            let lit = ui.Color.mix_srgb(faint, color, ui.clamp01(live - i.to_f32()))
+            let style = v.style(ui.Style { bg: .Some(lit), radius: 2.5 })
+            v.col_ix(i, ui.Box { w: .Fixed { pt: w }, h: .Fill, style }) { _ => () }
+        }
+    }
+}
+
+priv fn footer(mut v: ui.View<Msg>, s: State, c: Ink) {
+    v.row("footer", ui.Box { h: .Fill, pad: ui.Insets { left: PAD, right: PAD - BUTTON_PAD }, gap: 12.0, align: .Center }) { mut v =>
+        v.col("today", ui.Box {}) { mut v =>
+            line(mut v, "runs", today_line(s.today), .Fill, 11.0, ui.FACE_REGULAR, .Left, c.muted)
+            if !s.outside.is_empty() {
+                line(mut v, "outside", outside_line(s.outside.len()), .Fill, 11.0, ui.FACE_REGULAR, .Left, c.muted)
+            }
+        }
+        v.button_styled("quit", "Quit", v.style(quiet(c)), .Quit)
+    }
+}

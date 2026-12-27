@@ -1,0 +1,8 @@
+{
+  "name": "Node's own test runner",
+  "programs": ["node"],
+  "links": [],
+  "heavy": ["--test"],
+  "light": ["--watch"],
+  "examples": { "heavy": ["node --test", "node --test test/a.test.js"], "light": ["node server.js", "node --test --watch"] }
+}

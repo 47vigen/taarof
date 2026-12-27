@@ -1,0 +1,8 @@
+{
+  "name": "Maven",
+  "programs": ["mvn", "mvnw"],
+  "links": ["mvn"],
+  "heavy": ["test", "verify", "package", "install", "compile", "deploy"],
+  "light": ["--version", "-v", "--help"],
+  "examples": { "heavy": ["mvn test", "mvnw -q verify", "mvn clean install"], "light": ["mvn --version", "mvn dependency:tree", "mvn clean"] }
+}

@@ -1,0 +1,51 @@
+namespace taarof
+
+priv fn done(command: str, exit: u64, waited_s: u64, ran_s: u64) -> Finished {
+    Finished {
+        at_ms: 1, project: "a/b", command: command.clone(), exit, waited_ms: waited_s * 1000, ran_ms: ran_s * 1000
+        peak_mb: 0, peak_live: 0, starved_pct: 0, others_pct: 0, crowded: false, stopped: false
+    }
+}
+
+test "the report adds up, and a stopped run is not a failed one" {
+    let stopped = done("go test ./x", 143, 0, 5)
+    stopped.stopped = true
+    let runs: Vec<Finished> = [done("go test ./...", 1, 30, 7200), done("go vet ./...", 0, 10, 2), stopped]
+    let text = summary(7, runs, ["docker build .", "docker build -t x ."])
+    assert text.contains("3 runs, 2.0 h of work; 1 failed, 1 stopped")
+    assert text.contains("waited 40 s in all, 30 s at most; 10 s of it before runs under 10 s")
+    assert text.contains("60% of the heavy commands seen")
+    assert text.contains("most time:    go test 2.0 h (2), go vet 2 s (1)")
+    assert text.contains("went outside: docker build (2)")
+}
+
+test "names the kind of work" {
+    assert kind("go test ./... -count=1") == "go test"
+    assert kind("vitest") == "vitest" && kind("") == ""
+    assert kind("node /x/y.mjs run") == "node run"
+}
+
+test "logs outlive an emptied /tmp" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        std.sys.Env.Test.set("TAAROF_HOME", "/h")
+        std.sys.Fs.make_dir_all("/h/log")?
+        let today = "/h/log/${day_name(0)}.jsonl"
+        std.sys.write_text(today, "a\nb\n")?
+        keep_logs("/h")
+        std.sys.write_text(today, "c\n")?
+        keep_logs("/h")
+        assert all_lines("/h", ".jsonl").len() == 3
+    }
+}
+
+test "logs older than thirty days go, and nothing else" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Live } {
+        std.sys.Env.Test.set("TAAROF_HOME", "/h")
+        std.sys.Fs.make_dir_all("/h/log")?
+        std.sys.Fs.make_dir_all("/h/kept/log")?
+        let names: Vec<str> = ["7-${day_name(31)}.jsonl", "${day_name(400)}.outside", "7-${day_name(30)}.jsonl", "notes.txt", "0000-aa-11.jsonl"]
+        for n in names { std.sys.write_text("/h/kept/log/$n", "x\n")? }
+        keep_logs("/h")
+        assert std.sys.Fs.list("/h/kept/log")?.len() == 3 && std.sys.Fs.exists("/h/kept/log/${names[2]}")?
+    }
+}

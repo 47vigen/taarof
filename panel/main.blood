@@ -1,0 +1,219 @@
+/// The loop: read the state every two seconds, every second while the panel is open, and keep the last ten minutes.
+namespace panel
+
+const CLOSED_NS: u64 = 2_000_000_000
+const OPEN_NS: u64 = 1_000_000_000
+/// How long a step of a movement is. The clock of a fast display costs four times as much and looks the same.
+const STEP_MS: u64 = 25
+const PANEL_RADIUS: f32 = 14.0
+
+/// Keeps the model, the menu bar item and the cards up to date.
+priv linear struct Watch {
+    app: Obj, path: str, item: Item, cpu: machine.Cpu, last_ns: u64 = 0
+    cards: Vec<Card> = [], links: Vec<Link>, kills: Vec<Kill>, signals: std.sys.SignalWatcher
+}
+
+priv fn Watch.wait_ms(w: Watch, every_ns: u64) -> u64 needs { std.sys.Clock } {
+    let gone = std.sys.Clock.now() - w.last_ns
+    if gone >= every_ns { 0 } else { (every_ns - gone) / 1_000_000 + 1 }
+}
+
+/// Looks at everything once. True when a button of the panel went back.
+priv fn Watch.read(mut w: Watch, mut m: Model) -> bool needs {
+    Cocoa, ui.WindowHost, machine.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process
+} {
+    let now = machine.cpu()
+    let memory = machine.memory()
+    let storage = machine.storage()
+    m.mac = Mac {
+        total_mb: memory.total_mb, used_mb: memory.used_mb
+        cpu_pct: now.percent_since(w.cpu), cores: machine.cores()
+        disk_mb: storage.total_mb, disk_free_mb: storage.free_mb
+    }
+    m.state = read_state(w.path)
+    m.dark = is_dark(w.app)
+    m.still = Cocoa.reduce_motion(Cocoa.shared_workspace(Cocoa.workspace()))
+    reap(mut w.kills, mut m)
+    turn_all(mut w.links, mut m)
+    m.remember((std.sys.Clock.wall().ns / 1_000_000).to_u64())
+    m.paint()
+    w.cpu = now
+    w.last_ns = std.sys.Clock.now()
+    update_item(mut w.item, m)
+    sync_cards(w.app, mut w.cards, m)
+    m.settle(w.last_ns)
+}
+
+/// Reads which other Macs there are, and forgets nothing about the ones that stay.
+priv fn Watch.meet(mut w: Watch, mut m: Model) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    meet(mut w.links, mut m, parse_macs(std.sys.Fs.read_text(settings_path()) ?? ""))
+}
+
+/// Told to end from outside: the children have to go first.
+priv fn Watch.is_over(w: Watch) -> bool needs { std.sys.Signals } {
+    (std.sys.Signals.try_recv(w.signals) ?? .None) is .Some(_)
+}
+
+/// Lets kills that were asked for reach their run, then leaves nothing behind.
+priv fn Watch.close(move w: Watch) needs { ui.WindowHost, std.sys.Clock, std.sys.Process, std.sys.Signals } {
+    let Watch { cards, links, kills, signals, .. } = move w
+    close_cards(mut cards)
+    hang_up_all(move links)
+    let until = std.sys.Clock.now() + LAST_KILL_NS
+    kills.drain_with { move k =>
+        let Kill { child, .. } = move k
+        let _ = child.wait_within(until - std.num.min(std.sys.Clock.now(), until)) ?? .None
+        std.sys.IoChild.abort(move child)
+    }
+    std.sys.SignalWatcher.close(move signals) ?? ()
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+    provide {
+        Cocoa, ui.WindowHost, machine.Sys
+        objc.Runtime, objc.DarwinAutoreleasePool, objc.BlockSys, objc.DarwinBlockRuntime
+    } {
+        let app = start_app()
+        let signals = std.sys.Signals.open([.Term])?
+        let w = Watch {
+            app, path: state_path(), item: add_item(), cpu: machine.cpu()
+            links: Vec.new_linear(), kills: Vec.new_linear(), signals: move signals
+        }
+        let m = Model { spots: parse_cards(std.sys.Fs.read_text(cards_path()) ?? "") }
+        w.meet(mut m)
+        while !m.quit {
+            objc.with_autorelease_pool() {
+                if w.wait_ms(CLOSED_NS) == 0 { let _ = w.read(mut m) }
+                if Cocoa.state(w.item.button) == 1 {
+                    show(mut w, mut m)
+                    m.open = false
+                    Cocoa.set_state(w.item.button, 0)
+                } else if w.cards.is_empty() {
+                    ui.WindowHost.wait(w.wait_ms(CLOSED_NS))
+                } else if turn_cards(mut w.cards, mut m, w.wait_ms(CLOSED_NS)) {
+                    Cocoa.set_state(w.item.button, 1)
+                }
+                if w.is_over() { m.quit = true }
+            }
+        }
+        Watch.close(move w)
+    }
+    0
+}
+
+priv fn dress(mut sh: ui.Window, dark: bool, radius: f32) needs { ui.WindowHost } {
+    let glass = ui.GlassKnobs.glass(.Regular, radius)
+    let _ = sh.set_theme(if dark { .Dark } else { .Light })
+    let _ = sh.set_glass(ui.GlassKnobs { appearance: if dark { .Dark } else { .Light }, ..glass })
+}
+
+/// One step of what moves.
+priv fn tick(mut scene: ui.Scene<Msg>, mut m: Model) needs { ui.WindowHost } {
+    scene.input_with(mut m, .Tick { now_ns: ui.WindowHost.now_ns() }, draw, { mut _m, move _msg, move cmds => move cmds })
+}
+
+/// Lays the content out for the new height. `ui` reports a resize only when the person makes it.
+pub fn fit(mut scene: ui.Scene<Msg>, mut m: Model, tall: f32) {
+    scene.input_with(mut m, .Resize { width: WIDTH, height: tall }, draw, { mut _m, move _msg, move cmds => move cmds })
+}
+
+/// Does what the clicks on runs since the last look ask for. True when the rows look different now.
+priv fn act(mut kills: Vec<Kill>, mut m: Model) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let now = std.sys.Clock.now()
+    let changed = m.settle(now) || !m.clicked.is_empty()
+    for who in std.mem.take(mut m.clicked) { if m.click(who, now) { start_kill(mut kills, mut m, who) } }
+    changed
+}
+
+/// Opens the panel and stays until a second click on the icon, a click elsewhere, Escape or Quit.
+/// The window is closed, not hidden: it opens about as fast, and the closed app is smaller and quieter.
+priv fn show(mut w: Watch, mut m: Model) needs {
+    Cocoa, ui.WindowHost, machine.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals
+    objc.AutoreleasePool, objc.BlockSys, objc.BlockRuntime
+} {
+    m.dark = is_dark(w.app)
+    m.open = true
+    m.armed = .None
+    w.meet(mut m)
+    turn_all(mut w.links, mut m)
+    m.tallest = std.f32.min(PANEL_MAX, (screen_height(w.item.button) ?? PANEL_MAX) - 2.0 * PAD)
+    let tall = height(m)
+    let sh = ui.Window.open(WIDTH, tall, "taarof", .Dark, .FloatingPanel { start_hidden: true })
+    if !sh.is_open() { return }
+    defer sh.close()
+    dress(mut sh, m.dark, PANEL_RADIUS)
+    let _ = sh.set_window_level(.PopUp)
+    if under(w.item.button, WIDTH, tall) is .Some(at) {
+        let _ = ui.WindowHost.set_panel_origin(sh.host_handle(), at.x.to_f32(), at.y.to_f32())
+    }
+
+    let host = sh.host_handle()
+    let button = w.item.button
+    let outside = Cocoa.on_event() { _e =>
+        // A click on the icon already closes the panel. Closing it here as well would let that click open it again.
+        if !mouse_is_on(button) { let _ = ui.WindowHost.post_event(host, ui.engine.EV_QUIT.to_u64(), 0, 0, 0) }
+    }
+    defer objc.block_release(move outside)
+    let monitor = Cocoa.monitor(Cocoa.event(), ANY_MOUSE_DOWN, outside)
+    defer stop_monitor(monitor)
+
+    let s = ui.Session.open<Msg>(256, WIDTH, tall)
+    if m.still { s.set_motion(.Reduced) }
+    let events: Vec<ui.engine.HostEvent> = Vec.filled(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let visible = false
+    let moving = false
+    while m.open && Cocoa.state(w.item.button) == 1 {
+        objc.with_autorelease_pool() {
+            if moving { tick(mut s.scene, mut m) }
+            let kind = s.scene.step_host_with(m, mut sh, draw)
+            moving = s.scene.wants_frame_now()
+            if !(kind is .Idle) || sh.has_pending_submit() { let _ = sh.present(mut s.scene, kind, false) }
+            if !visible { sh.set_visible(true) }
+            visible = true
+            let rest = std.num.min(w.wait_ms(OPEN_NS), m.armed_ms(std.sys.Clock.now()))
+            let wait = if moving { std.num.min(rest, STEP_MS) } else { rest }
+            let alive = sh.poll_inputs_with(wait, mut events, mut s.scene, mut m, ui.OutlineText {}, draw,
+                { mut m, move msg, move cmds =>
+                    match move msg {
+                        .Kill { who } => {
+                            m.clicked.push(move who)
+                            // A click focuses the button, and a space typed next would be the second click.
+                            cmds.focus(ui.Id.none())
+                        }
+                        .Switch { mac } => {
+                            m.switch_card(mac)
+                            m.switched = true
+                        }
+                        .Close => { m.open = false }
+                        .Quit => { m.quit = true }
+                        .Handle(_) => ()
+                    }
+                    move cmds
+                })
+            if w.is_over() { m.quit = true }
+            if !alive || m.quit { m.open = false }
+            if act(mut w.kills, mut m) { s.invalidate() }
+            if std.mem.take(mut m.switched) {
+                save_cards(m.spots)
+                sync_cards(w.app, mut w.cards, m)
+                s.invalidate()
+            }
+            // A click on a card also does what a click on the icon does.
+            if turn_cards(mut w.cards, mut m, 0) { m.open = false }
+            if w.wait_ms(OPEN_NS) == 0 {
+                let was_dark = m.dark
+                let _ = w.read(mut m)
+                let now = height(m)
+                if now != tall {
+                    tall = now
+                    sh.set_logical_size(WIDTH.to_u32(), tall.to_u32())
+                    fit(mut s.scene, mut m, tall)
+                }
+                if m.dark != was_dark { dress(mut sh, m.dark, PANEL_RADIUS) }
+                // Without a frame the scene's clock stands still, and a spring would jump to its end.
+                s.sync_clock(ui.WindowHost.now_ns())
+                s.invalidate()
+            }
+        }
+    }
+}

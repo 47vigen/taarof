@@ -1,0 +1,257 @@
+/// The cards on the desktop: a small window for each Mac the person turned on, over the icons and behind all else.
+namespace panel
+
+/// As large as a small widget of macOS, and as round.
+const CARD: f32 = 164.0
+const CARD_RADIUS: f32 = 22.0
+const CARD_PAD: f32 = 14.0
+const CARD_MARGIN: f64 = 16.0
+/// So much of a card has to be on a screen for a person to get hold of it.
+const CARD_GRIP: f64 = 40.0
+/// A new picture costs much more than looking at the numbers, so small changes wait this long for one.
+const CARD_NS: u64 = 5_000_000_000
+/// Less than this between press and release is a click.
+const SLIP: f64 = 4.0
+/// `kCGDesktopIconWindowLevelKey`
+const DESKTOP_ICONS: i32 = 18
+/// On every Space, still while Mission Control moves the rest, and left out when one cycles through windows.
+const PART_OF_DESKTOP: u64 = 0x51
+/// `NSWindowOcclusionStateVisible`
+const IN_SIGHT: u64 = 2
+
+/// The bottom left corner of a card, in AppKit's coordinates.
+@derive(std.Json, Copy, Eq)
+pub struct Place { pub x: i64, pub y: i64 }
+
+/// The card of one Mac, empty for this one. It keeps its place while it is off.
+@derive(std.Json, Eq)
+pub struct Spot { pub mac: str = "", pub on: bool = false, pub at: Option<Place> = .None }
+
+@derive(std.Json)
+priv struct CardsFile { cards: Vec<Spot> = [] }
+
+@derive(Copy, Eq)
+pub enum Handling { Press, Take, Drop }
+
+pub fn cards_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("TAAROF_HOME") is .Some(home) { return "$home/panel.json" }
+    "${std.sys.Env.var("HOME") ?? ""}/Library/Application Support/taarof/panel.json"
+}
+
+pub fn parse_cards(text: str) -> Vec<Spot> { (std.json.decode<CardsFile>(text) ?? CardsFile {}).cards }
+
+pub fn cards_text(spots: Vec<Spot>) -> str { std.json.encode(CardsFile { cards: spots.clone() }) }
+
+priv fn save_cards(spots: Vec<Spot>) needs { std.sys.Env, std.sys.Fs } {
+    let path = cards_path()
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/") ?? ()
+    // Without it the cards are only forgotten at the next start.
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(cards_text(spots))) ?? ()
+}
+
+pub fn Model.has_card(m: Model, mac: str) -> bool { m.spots.any { s => s.on && s.mac == mac } }
+
+pub fn Model.switch_card(mut m: Model, mac: str) {
+    if m.spots.find_index({ s => s.mac == mac }) is .Some(i) { m.spots[i].on = !m.spots[i].on }
+    else { m.spots.push(Spot { mac: mac.clone(), on: true }) }
+}
+
+/// Where a card goes: where the person left it, or in the top left corner of the first screen when it has no
+/// place yet or the screen of that place is gone. `nth` cards are there already.
+pub fn card_place(at: Option<Place>, screens: [objc.CgRect], nth: u64) -> objc.CgPoint {
+    let size = CARD.to_f64()
+    if at is .Some(p) {
+        let (x, y) = (p.x.to_f64(), p.y.to_f64())
+        for s in screens {
+            let (left, low) = (s.origin.x, s.origin.y)
+            if x + size - CARD_GRIP >= left && x + CARD_GRIP <= left + s.size.width
+                && y + size - CARD_GRIP >= low && y + CARD_GRIP <= low + s.size.height { return objc.CgPoint.new(x, y) }
+        }
+    }
+    if screens.len() == 0 { return objc.CgPoint.zero() }
+    let first = screens[0]
+    let down = (nth + 1).to_f64() * (size + CARD_MARGIN)
+    objc.CgPoint.new(first.origin.x + CARD_MARGIN, first.origin.y + first.size.height - down)
+}
+
+/// One open card. `colors` and `words` are what it shows since `drawn_ns`.
+priv struct Card {
+    mac: str, sh: ui.Window, s: ui.Session<Msg>, window: Obj, dark: bool
+    colors: str = "", words: str = "", drawn_ns: u64 = 0, moving: bool = false
+    /// While it is dragged: the pointer, seen from the corner of the card.
+    held: Option<objc.CgPoint> = .None
+    /// Where it was taken.
+    from: objc.CgPoint
+}
+
+priv fn open_card(app: Obj, mac: str, dark: bool) -> Option<Card> needs { Cocoa, ui.WindowHost } {
+    let title = if mac == "" { "taarof on the desktop" } else { "taarof on the desktop, $mac" }
+    let sh = ui.Window.open(CARD, CARD, title, .Dark, .OverlayHud { start_hidden: true })
+    let .Some(window) = window_named(app, title) else {
+        sh.close()
+        return .None
+    }
+    Cocoa.set_level(window, Cocoa.level_of(DESKTOP_ICONS).to_i64() + 1)
+    Cocoa.set_behavior(window, PART_OF_DESKTOP)
+    dress(mut sh, dark, CARD_RADIUS)
+    .Some(Card { mac: mac.clone(), sh, s: ui.Session.open<Msg>(64, CARD, CARD), window, dark, from: objc.CgPoint.zero() })
+}
+
+/// Opens and closes windows until they are the cards that are turned on.
+priv fn sync_cards(app: Obj, mut cards: Vec<Card>, m: Model) needs { Cocoa, ui.WindowHost } {
+    let wanted = [s.mac.clone() for s in m.spots if s.on && (s.mac == "" || m.others.any({ o => o.host == s.mac }))]
+    let i: u64 = 0
+    while i < cards.len() {
+        if wanted.contains(cards[i].mac) {
+            i += 1
+        } else {
+            cards[i].sh.close()
+            let _ = cards.try_remove(i)
+        }
+    }
+    for mac in wanted {
+        if cards.any({ c => c.mac == mac }) { continue }
+        if open_card(app, mac, m.dark) is .Some(c) { cards.push(move c) }
+    }
+}
+
+priv fn close_cards(mut cards: Vec<Card>) needs { ui.WindowHost } {
+    for i in 0..cards.len() { cards[i].sh.close() }
+    cards.clear()
+}
+
+/// Gives every card its share: its place, a new picture when it says something new, and what the person did to it.
+/// Waits in the first one, which takes the events of the whole app. True when a card was clicked.
+priv fn turn_cards(mut cards: Vec<Card>, mut m: Model, wait_ms: u64) -> bool needs { Cocoa, ui.WindowHost, std.sys.Env, std.sys.Fs } {
+    let pressed = false
+    let screens = all_screens()
+    for i in 0..cards.len() {
+        if m.spots.find_index({ s => s.mac == cards[i].mac }) is .Some(spot) {
+            lay(mut cards[i], m.spots[spot].at, screens, i)
+            show_card(mut cards[i], m)
+            poll_card(mut cards[i], mut m, if i == 0 { wait_ms } else { 0 })
+            for what in std.mem.take(mut m.handled) {
+                if handle(mut cards[i], what, mut m.spots[spot]) { pressed = true } else if what is .Drop { save_cards(m.spots) }
+            }
+            if cards[i].held is .Some(at) {
+                let mouse = Cocoa.mouse(Cocoa.event())
+                let _ = cards[i].sh.set_panel_origin((mouse.x - at.x).to_f32(), (mouse.y - at.y).to_f32())
+            }
+        }
+    }
+    pressed
+}
+
+/// macOS moves windows when a screen goes, and they go back to their place when it returns.
+priv fn lay(mut c: Card, at: Option<Place>, screens: Vec<objc.CgRect>, nth: u64) needs { Cocoa, ui.WindowHost } {
+    if c.held is .Some(_) { return }
+    let (is, want) = (Cocoa.frame(c.window).origin, card_place(at, screens, nth))
+    if (is.x - want.x).abs() >= 1.0 || (is.y - want.y).abs() >= 1.0 { let _ = c.sh.set_panel_origin(want.x.to_f32(), want.y.to_f32()) }
+}
+
+priv fn show_card(mut c: Card, m: Model) needs { Cocoa, ui.WindowHost } {
+    let first = c.drawn_ns == 0
+    // A card behind other windows is not drawn. It catches up when it is seen again.
+    if !first && Cocoa.occlusion(c.window) & IN_SIGHT == 0 { return }
+    let now = ui.WindowHost.now_ns()
+    let (colors, words) = card_words(m, c.mac)
+    // Motion for every small change costs ten times as much, so the ring moves only when a color comes or goes.
+    let moves = c.colors != colors
+    let turned = c.dark != m.dark
+    if turned {
+        c.dark = m.dark
+        dress(mut c.sh, m.dark, CARD_RADIUS)
+    }
+    if moves || turned || (c.words != words && now - c.drawn_ns >= CARD_NS) {
+        c.s.set_motion(if m.still { .Reduced } else if moves { .Full } else { .Instant })
+        c.colors = move colors
+        c.words = move words
+        c.drawn_ns = now
+        c.s.sync_clock(now)
+        c.s.invalidate()
+    }
+    let mac = c.mac.clone()
+    let kind = c.s.scene.step_host_with(m, mut c.sh) { m, mut v => draw_card(m, mac, mut v) }
+    let moving = c.s.scene.wants_frame_now()
+    if !(kind is .Idle) || c.sh.has_pending_submit() || moving != c.moving { let _ = c.sh.present(mut c.s.scene, kind, moving) }
+    c.moving = moving
+    if first { c.sh.set_visible(true) }
+}
+
+priv fn poll_card(mut c: Card, mut m: Model, wait_ms: u64) needs { ui.WindowHost } {
+    let mac = c.mac.clone()
+    let events: Vec<ui.engine.HostEvent> = Vec.filled(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let alive = c.sh.poll_inputs_with(wait_ms, mut events, mut c.s.scene, mut m, ui.OutlineText {}, { m, mut v => draw_card(m, mac, mut v) },
+        { mut m, move msg, move cmds =>
+            if msg is .Handle(what) { m.handled.push(what) }
+            move cmds
+        })
+    if !alive { m.quit = true }
+}
+
+/// What the person did to a card. True when it was a click.
+priv fn handle(mut c: Card, what: Handling, mut spot: Spot) -> bool needs { Cocoa } {
+    let corner = Cocoa.frame(c.window).origin
+    match what {
+        .Press => true
+        .Take => {
+            let mouse = Cocoa.mouse(Cocoa.event())
+            c.held = .Some(objc.CgPoint.new(mouse.x - corner.x, mouse.y - corner.y))
+            c.from = corner
+            false
+        }
+        .Drop => {
+            c.held = .None
+            if (corner.x - c.from.x).abs() + (corner.y - c.from.y).abs() < SLIP { return true }
+            spot.at = .Some(Place { x: std.f64.round(corner.x).to_i64(), y: std.f64.round(corner.y).to_i64() })
+            false
+        }
+    }
+}
+
+/// Which colors a card has, and everything it says in steps that can be seen.
+priv fn card_words(m: Model, mac: str) -> (str, str) {
+    let o = m.look_at(mac)
+    let s = split(o.state.runs, m.paints, o.mac)
+    let step = std.num.max(o.mac.total_mb / 200, 1)
+    let colors = "${o.reach is .Live} ${o.reach is .Lost} ${m.others.is_empty()} ${s.more > 0}"
+    let words = "${free_memory(o.mac)} ${o.mac.cpu_pct} ${disk(o.mac.disk_free_mb)} ${s.more / step}"
+    for mb in s.slots {
+        colors.push(" ${mb > 0}")
+        words.push(" ${mb / step}")
+    }
+    (colors, words)
+}
+
+priv fn draw_card(m: Model, mac: str, mut v: ui.View<Msg>) {
+    let c = ink(m.dark)
+    let o = m.look_at(mac)
+    let name = if mac != "" { mac.clone() } else if m.others.is_empty() { "" } else { "This Mac" }
+    v.col("card", ui.Box { h: .Fill, pad: ui.Insets.all(CARD_PAD), align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.on_click(.Handle(.Press))
+        v.on_drag { e =>
+            match e.kind {
+                .Start => .Some(.Handle(.Take))
+                .Move => .None
+                .End => .Some(.Handle(.Drop))
+                .Cancel => .Some(.Handle(.Drop))
+            }
+        }
+        v.describe_click_label("Open taarof")
+        if name != "" { line(mut v, "name", name, .Fill, 11.0, ui.FACE_SEMIBOLD, .Center, c.text) }
+        let z = if name == "" { RingSize { size: 98.0, width: 12.0, number: 22.0, words: 10.0 } }
+            else { RingSize { size: 78.0, width: 9.0, number: 18.0, words: 9.0 } }
+        ring(mut v, split(o.state.runs, m.paints, o.mac), o.mac, z, c)
+        if o.reach is .Live {
+            v.row("figures", ui.Box {}) { mut v =>
+                v.col("left", ui.Box { w: .Fixed { pt: 44.0 } }) { mut v => card_figure(mut v, "cpu", "CPU", "${o.mac.cpu_pct}%", false, .Left, c) }
+                if o.mac.has_storage() {
+                    let low = o.mac.storage().is_low()
+                    card_figure(mut v, "storage", if low { "Storage low" } else { "Storage" }, disk(o.mac.disk_free_mb), low, .Right, c)
+                }
+            }
+        } else {
+            line(mut v, "reach", if o.reach is .Lost { "Not reachable" } else { "Connecting" }, .Fill, 11.0, ui.FACE_REGULAR, .Center, c.muted)
+        }
+    }
+}

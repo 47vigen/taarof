@@ -1,0 +1,138 @@
+namespace taarof
+
+const USAGE: str = """
+    taarof COMMAND [ARGS...]   run a heavy command with a share of this Mac that grows and shrinks
+    taarof status              what is running, as JSON
+    taarof kill ID             stop a run and everything it started
+    taarof report [DAYS]       what heavy work did here lately, 7 days unless you say otherwise
+    taarof watch               this Mac and its runs, one JSON line a second
+    taarof mcp                 the same for agents, as an MCP server on standard input and output
+    taarof init                sets this Mac up; --help tells more
+    taarof run COMMAND ...     for a command that is itself named like one of these
+    """
+
+/// A release has the same number as its tag, `v0.1.0`.
+pub const VERSION: str = "0.1.0"
+
+/// The tool answers to its first name too.
+pub fn is_me(name: str) -> bool { name == "taarof" || name == "heavy" }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, machine.Sys, Exec } {
+        let args = std.os.args()
+        let called = (std.sys.Env.arg0_bytes() ?? std.bytes.Bytes.new()).to_str() ?? "taarof"
+        let name = std.path.file_name(called) ?? "taarof"
+        if name == RUSTC_GATE { return if args.is_empty() { 127 } else { gate_rustc(args) } }
+        if !is_me(name) { return shim(name, args) }
+        let verb = if args.len() > 0 { args[0].clone() } else { "" }
+        let more = args.len() > 1
+        if verb == "run" && more { return run_or_say(args[1..]) }
+        if verb == "gate" && more { return gate(args[1..]) }
+        if verb == "--version" { return say("taarof $VERSION") }
+        if verb == "init" { return init(args[1..]) }
+        if verb == "hook" && more {
+            if args[1] == "claude" { return claude_hook(home()) }
+            refresh_links(home(), lasting_path(home()))
+            return 0
+        }
+        if verb == "kill" && more { return kill(args[1]) }
+        if verb == "status" { return say(std.json.encode_pretty(fresh_state(home()))) }
+        if verb == "watch" { return watch() }
+        if verb == "mcp" { return serve() }
+        if verb == "report" { return say(report(if more { (try std.num.parse_u64(args[1])).ok() ?? 7 } else { 7 })) }
+        if verb != "" && !verb.starts_with("-") { return run_or_say(args) }
+        std.sys.Stdio.eprintln(USAGE)
+        if verb == "--help" { 0 } else { 2 }
+    }
+}
+
+priv fn say(text: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) ?? ()
+    0
+}
+
+priv fn run_or_say(args: [str]) -> u8
+    needs { Exec, machine.Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    if is_off() {
+        become(args) ?? ()
+        return 127
+    }
+    try { run(args)? } catch {
+        std.sys.IoError { path, kind } => {
+            if kind == .Denied { std.sys.Stdio.eprintln("taarof: cannot use $path, so this runs without a share of its own") }
+            become(args) ?? ()
+            std.sys.Stdio.eprintln("taarof: $path: $kind")
+            127
+        }
+        std.Malformed { .. } => 127
+    }
+}
+
+/// `heavy` was called as `name`: a heavy command becomes a run, anything else goes straight through.
+priv fn shim(name: str, args: [str]) -> u8
+    needs { Exec, machine.Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let me = std.sys.Fs.resolve(std.sys.Process.self_path() ?? "") ?? ""
+    let .Some(program) = real_program(name, std.sys.Env.var("PATH") ?? "", me) else {
+        std.sys.Stdio.eprintln("$name: command not found")
+        return 127
+    }
+    let full: Vec<str> = [program]
+    for a in args { full.push(a.clone()) }
+    if load_tools(home()).is_heavy(full) && !read_settings(home()).leaves_alone(full) { return run_or_say(full) }
+    become(full) ?? ()
+    127
+}
+
+/// Asks the run to end itself. A pid from a file may by now belong to something else.
+pub fn stop_run(root: str, id: str) -> bool needs { machine.Sys, std.sys.Clock, std.sys.Fs } {
+    let dir = "$root/runs/$id"
+    let pid = run_pid(id)
+    if pid == 0 || !(std.sys.Fs.exists(dir) ?? false) || !machine.is_alive(pid) { return false }
+    save("$dir/stop", "")
+    let clock = std.time.Timer.start()
+    while clock.elapsed_ms() < 2 * GRACE_MS {
+        if !(std.sys.Fs.exists(dir) ?? false) { return true }
+        std.time.sleep(std.time.millis(50))
+    }
+    false
+}
+
+priv fn kill(id: str) -> u8 needs { machine.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if stop_run(home(), id) { return say("taarof: stopped $id") }
+    std.sys.Stdio.eprintln("taarof: no run $id")
+    1
+}
+
+@derive(std.Json)
+pub struct Mac {
+    pub total_mb: u64
+    pub used_mb: u64
+    pub cpu_pct: u64
+    pub cores: u64
+    pub disk_mb: u64
+    pub disk_free_mb: u64
+}
+
+@derive(std.Json)
+pub struct Look { pub mac: Mac, pub state: State }
+
+pub fn mac_since(before: machine.Cpu) -> Mac needs { machine.Sys } {
+    let m = machine.memory()
+    let disk = machine.storage()
+    Mac {
+        total_mb: m.total_mb, used_mb: m.used_mb, cpu_pct: machine.cpu().percent_since(before), cores: machine.cores()
+        disk_mb: disk.total_mb, disk_free_mb: disk.free_mb
+    }
+}
+
+/// For a panel on another Mac. Ends when nobody reads any more.
+priv fn watch() -> u8 needs { machine.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let before = machine.cpu()
+    loop {
+        std.time.sleep(std.time.millis(1000))
+        let line = std.json.encode(Look { mac: mac_since(before), state: fresh_state(home()) })
+        before = machine.cpu()
+        let read = try { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))?; true } catch { std.sys.IoError { .. } => false }
+        if !read { return 0 }
+    }
+}

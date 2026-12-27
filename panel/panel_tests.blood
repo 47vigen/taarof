@@ -1,0 +1,274 @@
+namespace panel
+
+const NOW: u64 = 1_798_300_000_000
+const NOON: u64 = 43_200_000
+
+test "the documented state file is read, waiting runs last" {
+    let s = parse_state("""
+        {"at_ms": 1798299999000, "runs": [
+          {"id": "2", "project": "prices", "command": "go test", "state": "waiting", "elastic": true, "live": 0, "limit": 0, "trend": 0, "mb": 0, "started_ms": 1, "note": "needs 0.8 GB, 0.5 free"},
+          {"id": "1", "project": "web", "command": "vitest", "state": "running", "elastic": true, "live": 2, "limit": 3, "trend": -1, "mb": 700, "started_ms": 1, "note": ""}],
+         "outside": [{"project": "shop", "command": "next build", "mb": 2400}],
+         "today": {"runs": 12, "failures": 3, "crowded_failures": 1, "waited_s": 40}}
+        """, NOW, NOON)
+    assert s.runs.len() == 2 && s.outside.len() == 1
+    assert s.runs[0].project == "web" && s.runs[0].trend == -1
+    assert s.runs[1].note == "needs 0.8 GB, 0.5 free"
+    assert headline(s) == "1 running, 1 waiting"
+    assert today_line(s.today) == "12 runs today, 1 timed out while the Mac was crowded"
+}
+
+test "a missing, cut or stale file is an idle Mac" {
+    assert parse_state("", NOW, NOON) == State {}
+    assert parse_state("{\"at_ms\": 1798299999000, \"runs\": [{\"id\"", NOW, NOON) == State {}
+    assert parse_state("[1, 2]", NOW, NOON) == State {}
+    let old = parse_state("{\"at_ms\": 1798299994000, \"runs\": [{\"id\": \"1\"}], \"outside\": [{\"mb\": 1}], \"today\": {\"runs\": 4}}", NOW, NOON)
+    assert old.runs.is_empty() && old.outside.is_empty() && old.today.runs == 4
+}
+
+test "today's numbers end at midnight" {
+    let text = "{\"at_ms\": ${NOW - NOON}, \"today\": {\"runs\": 4}}"
+    assert parse_state(text, NOW, NOON).today.runs == 4
+    assert parse_state(text, NOW, NOON / 2).today.runs == 0
+}
+
+test "runs without an id of their own still get their own row" {
+    let s = parse_state("{\"at_ms\": 1798299999000, \"runs\": [{\"live\": 1}, {\"live\": 2}, {\"id\": \"7\"}, {\"id\": \"7\"}]}", NOW, NOON)
+    assert s.runs.len() == 4
+    for i in 0..4u64 {
+        assert !s.runs[i].id.is_empty()
+        for j in 0..i { assert s.runs[i].id != s.runs[j].id }
+    }
+}
+
+test "missing and unknown fields do not hide the rest" {
+    let s = parse_state("{\"at_ms\": 1798299999000, \"new\": {}, \"runs\": [{\"project\": \"web\", \"later\": [1]}]}", NOW, NOON)
+    assert s.runs.len() == 1 && s.runs[0].project == "web" && !s.runs[0].elastic
+}
+
+test "text from a command line is cut and stays on one line" {
+    let long = std.text.repeat("ab\\né", 200)
+    let s = parse_state("{\"at_ms\": 1798299999000, \"runs\": [{\"command\": \"$long\"}]}", NOW, NOON)
+    assert s.runs[0].command.len() <= TEXT_MAX && !s.runs[0].command.contains("\n")
+}
+
+test "huge numbers are shown, not trapped on" {
+    let max = std.u64.MAX
+    let s = parse_state("{\"at_ms\": $max, \"runs\": [{\"live\": $max, \"mb\": $max}]}", NOW, NOON)
+    assert s.runs.len() == 1 && gb(s.runs[0].mb).len() > 0 && workers(s.runs[0]).len() > 0
+}
+
+test "level says idle, running or tight" {
+    let calm = Mac { total_mb: 18432, used_mb: 9000 }
+    let full = Mac { total_mb: 18432, used_mb: 17500 }
+    let busy = State { runs: [Run {}] }
+    assert level(State {}, calm) == .Idle
+    assert level(busy, calm) == .Running
+    assert level(busy, full) == .Tight && level(State {}, full) == .Tight
+    assert !Mac {}.is_tight()
+}
+
+test "words for numbers" {
+    assert gb(1900) == "1.9" && gb(700) == "0.7" && gb(18432) == "18" && gb(0) == "0"
+    assert workers(Run { live: 6, trend: 1 }) == "6 workers ↑"
+    assert workers(Run { live: 1, trend: -1 }) == "1 worker ↓"
+    assert workers(Run { live: 0 }) == "0 workers"
+    assert headline(State {}) == "Nothing running"
+    assert today_line(Today { runs: 1 }) == "1 run today"
+    assert today_line(Today { runs: 35, stopped: 2 }) == "35 runs today, 2 stopped"
+    assert today_line(Today { runs: 35, stopped: 2, crowded_failures: 8 }) == "35 runs today, 8 timed out while the Mac was crowded"
+}
+
+test "the panel stays on the screen, also when the menu bar item has no real place yet" {
+    let screen = objc.CgRect.new(0.0, 0.0, 1440.0, 875.0)
+    let under = place(objc.CgRect.new(700.0, 875.0 - 1.0, 40.0, 24.0), screen, 400.0, 300.0)
+    assert under.x == 520.0 && under.y == 568.0
+    let edge = place(objc.CgRect.new(1400.0, 874.0, 40.0, 24.0), screen, 400.0, 300.0)
+    assert edge.x == 1032.0
+    let nowhere = place(objc.CgRect.new(-4000.0, -900.0, 40.0, 24.0), screen, 400.0, 300.0)
+    assert nowhere.x == 8.0 && nowhere.y == 569.0
+}
+
+test "each level has its own icon" {
+    assert icon_svg(.Idle) != icon_svg(.Running) && icon_svg(.Running) != icon_svg(.Tight)
+}
+
+test "a click on the menu bar item is told from a click elsewhere" {
+    let item = objc.CgRect.new(2765.0, 1410.0, 36.0, 30.0)
+    assert holds(item, objc.CgPoint.new(2783.0, 1425.0))
+    assert holds(item, objc.CgPoint.new(2783.0, 1440.0))
+    assert !holds(item, objc.CgPoint.new(2783.0, 1400.0))
+    assert !holds(item, objc.CgPoint.new(2700.0, 1425.0))
+}
+
+test "the content is laid out again when the open panel changes height" {
+    let m = Model { state: State { runs: [Run { id: "1" }] } }
+    let scene = ui.Scene.open<Msg>(256, WIDTH, height(m))
+    m.state.outside.push(Outside {})
+    let tall = height(m)
+    fit(mut scene, mut m, tall)
+    assert scene.vp().h == tall && scene.vp().w == WIDTH
+}
+
+test "Escape closes the panel" {
+    let m = Model { open: true }
+    let scene = ui.Scene.open<Msg>(256, WIDTH, height(m))
+    let _ = scene.step_with(m, mut ui.Window.headless(.Dark), ui.OutlineText {}, draw)
+    scene.input_with(mut m, .Key { key: .Escape }, draw, { mut m, move msg, move cmds =>
+        if msg is .Close { m.open = false }
+        move cmds
+    })
+    assert !m.open
+}
+
+test "every part is drawn, with ordinary, impossible and missing numbers" {
+    let many = [Run { id: "$i", project: "p$i", state: if i == 11 { "waiting" } else { "running" }, elastic: i % 2 == 0, live: i, limit: i + 1, mb: 100 * i, note: "needs 1 GB" } for i in 0..12u64]
+    let odd = Mac { total_mb: 1000, used_mb: std.u64.MAX, cpu_pct: 900, cores: 0, disk_mb: 5, disk_free_mb: 9 }
+    for mac in [Mac { total_mb: 18432, used_mb: 9000, cpu_pct: 5, cores: 11, disk_mb: 400_000, disk_free_mb: 9000 }, odd, Mac {}] {
+        let m = Model { mac, state: State { runs: many.clone() }, others: [Other { host: "studio", reach: .Live, mac, state: State { runs: many.clone() } }, Other { host: "attic", reach: .Lost }] }
+        for i in 0..130u64 { m.remember(1 + i * 5000) }
+        m.paint()
+        let scene = ui.Scene.open<Msg>(256, WIDTH, height(m))
+        let _ = scene.step_with(m, mut ui.Window.headless(.Dark), ui.OutlineText {}, draw)
+        assert scene.node_count() > 100 && height(m) <= PANEL_MAX
+        let card = ui.Scene.open<Msg>(64, CARD, CARD)
+        for name in ["", "studio", "attic", "gone"] {
+            let _ = card.step_with(m, mut ui.Window.headless(.Dark), ui.OutlineText {}, { m, mut v => draw_card(m, name, mut v) })
+            assert card.node_count() > 5
+        }
+    }
+}
+
+const S: u64 = 1_000_000_000
+
+priv fn runs(ids: [str]) -> State {
+    let s = State {}
+    for id in ids { s.runs.push(Run { id: id.clone(), state: "running" }) }
+    s
+}
+
+test "one click arms, a second one within three seconds ends the run" {
+    let m = Model { state: runs(["7", "8"]) }
+    let seven = Target { id: "7" }
+    assert !m.click(seven, 10 * S) && m.is_armed(seven) && m.stopping.is_empty()
+    assert m.click(seven, 12 * S) && !m.is_armed(seven) && m.stopping.contains(seven)
+}
+
+test "a double-click only arms" {
+    let m = Model { state: runs(["7"]) }
+    let seven = Target { id: "7" }
+    assert !m.click(seven, 10 * S) && !m.click(seven, 10 * S) && !m.click(seven, 10 * S + 250_000_000)
+    assert m.is_armed(seven) && m.click(seven, 10 * S + 400_000_000)
+}
+
+test "an armed button goes back after three seconds" {
+    let m = Model { state: runs(["7"]) }
+    let seven = Target { id: "7" }
+    assert !m.click(seven, 10 * S)
+    assert !m.settle(12 * S) && m.armed_ms(12 * S) == 1001
+    assert m.settle(13 * S) && !m.is_armed(seven) && m.armed_ms(13 * S) == std.u64.MAX
+    assert !m.click(seven, 14 * S)
+    // Late by itself, also when nobody has settled in between.
+    assert !m.click(seven, 17 * S) && m.stopping.is_empty()
+}
+
+test "a second click only counts on the armed run, wherever its row went" {
+    let m = Model { state: runs(["7", "8"]), others: [Other { host: "mini", reach: .Live, state: runs(["7"]) }] }
+    assert !m.click(Target { id: "7" }, 10 * S)
+    m.state = runs(["8", "7"])
+    assert !m.click(Target { id: "8" }, 11 * S) && !m.is_armed(Target { id: "7" })
+    assert !m.click(Target { host: "mini", id: "7" }, 11 * S)
+    assert !m.click(Target { id: "7" }, 11 * S)
+    assert m.click(Target { id: "7" }, 12 * S) && m.stopping.len() == 1
+}
+
+test "a run that ended is neither armed nor stopping" {
+    let m = Model { state: runs(["7", "8"]), stopping: [Target { id: "8" }] }
+    assert !m.click(Target { id: "7" }, 10 * S)
+    m.state = runs(["9"])
+    assert m.settle(11 * S) && m.armed is .None && m.stopping.is_empty()
+}
+
+test "only an id of digits reaches a command line" {
+    assert Run { id: "51234" }.can_stop()
+    for id in ["", "5;reboot", "-1", "5 6", "7#1", "$(x)", "123456789012345678901"] { assert !Run { id: id.clone() }.can_stop() }
+}
+
+test "a line of taarof watch is read, anything else is not" {
+    let b = parse_watch("""
+        {"mac":{"total_mb":16384,"used_mb":9100,"cpu_pct":41,"cores":12},"state":{"at_ms":5,"runs":[{"id":"1","state":"waiting"},{"id":"2","command":"a\\nb"}]}}
+        """)
+    assert b is .Some(_)
+    if b is .Some(it) {
+        assert it.mac.cores == 12 && it.state.runs.len() == 2
+        assert it.state.runs[0].id == "2" && it.state.runs[0].command == "a b"
+    }
+    for line in ["", "Last login: today", "{}", "[]", "{\"mac\":{}}", "{\"mac\":{\"total_mb\":-1},\"state\":{}}"] { assert parse_watch(line) is .None }
+}
+
+test "numbers from another Mac cannot break the panel" {
+    let max = std.u64.MAX
+    let b = parse_watch("{\"mac\":{\"total_mb\":$max,\"used_mb\":$max,\"cpu_pct\":$max,\"cores\":$max},\"state\":{}}")
+    assert b is .Some(_)
+    if b is .Some(it) { assert it.mac.is_tight() && it.mac.cpu_pct == 100 }
+}
+
+test "a line of an older taarof watch has no storage, a newer one has" {
+    let old = parse_watch("{\"mac\":{\"total_mb\":16384,\"used_mb\":9100,\"cpu_pct\":41,\"cores\":12},\"state\":{}}")
+    let new = parse_watch("{\"mac\":{\"total_mb\":16384,\"used_mb\":9100,\"cpu_pct\":41,\"cores\":12,\"disk_mb\":476837,\"disk_free_mb\":19073},\"state\":{}}")
+    if old is .Some(b) { assert !b.mac.has_storage() } else { assert false }
+    if new is .Some(b) { assert b.mac.has_storage() && b.mac.storage().is_low() } else { assert false }
+}
+
+test "words for free memory and storage" {
+    assert free_memory(Mac { total_mb: 18432, used_mb: 13312 }) == "5.0" && free_memory(Mac { total_mb: 1000, used_mb: 2000 }) == "0.0"
+    assert free_memory(Mac { total_mb: 524288, used_mb: 4096 }) == "508"
+    // Storage counts as Finder does, 1000 MB to the GB.
+    assert disk(19073) == "20 GB" && disk(4000) == "4.2 GB" && disk(0) == "0 GB" && disk(1_907_348) == "2 TB" && disk(1_192_093) == "1.3 TB"
+}
+
+test "the settings name the other Macs" {
+    assert parse_macs("{\"macs\": [\"studio\", \" mini \", \"studio\", \"\", \"-oProxyCommand=x\"], \"full_checks\": 2, \"new\": {}}") == ["studio", "mini"]
+    for text in ["", "{}", "{\"macs\": 3}", "studio"] { assert parse_macs(text).is_empty() }
+}
+
+test "the panel is as tall as what it shows, up to its maximum" {
+    for (n, list) in [(0u64, 0.0f32), (1, 59.0), (3, 151.0)] {
+        let m = Model {}
+        for i in 0..n { m.state.runs.push(Run { id: "$i" }) }
+        assert height(m) == HERE + 1.0 + list + FOOTER
+    }
+    let m = Model {}
+    for i in 0..40u64 { m.state.runs.push(Run { id: "$i" }) }
+    assert height(m) <= PANEL_MAX && height(m) > PANEL_MAX - ROW - FOOTER_LINE
+}
+
+test "each other Mac adds its header and its rows, and long lists give way so that the panel stays on the screen" {
+    let m = Model { state: runs(["1"]), others: [Other { host: "a", reach: .Live }] }
+    let alone = height(Model { state: runs(["1"]) })
+    assert height(m) == alone + THERE + 1.0
+    m.others[0].state = runs(["1", "2"])
+    assert height(m) == alone + THERE + 2.0 + 2.0 * ROW + 2.0 * LIST_PAD
+    m.others[0] = Other { host: "a", reach: .Lost }
+    assert height(m) == alone + TITLE + 1.0
+    let many: Vec<str> = []
+    for i in 0..30u64 { many.push("$i") }
+    for macs in 1..=6u64 {
+        let busy = Model { state: runs(many) }
+        busy.state.outside.push(Outside {})
+        for i in 0..macs { busy.others.push(Other { host: "$i", reach: .Live, state: runs(many) }) }
+        assert height(busy) <= PANEL_MAX && height(busy) > PANEL_MAX - (macs + 1).to_f32() * ROW
+    }
+    assert most_rows([30, 2], 250.0) == 2 && most_rows([30, 0], 250.0) == 4 && most_rows([30, 30], 10.0) == 1
+}
+
+test "a waiting run says why in one short line" {
+    assert Run { note: "needs 6.0 GB, 5.0 free" }.why() == "needs 6.0 GB"
+    assert Run { note: "another run uses the same checkout" }.why() == "another run uses the same checkout"
+}
+
+test "a small screen gets a smaller panel" {
+    let m = Model { tallest: 500.0 }
+    for i in 0..30 { m.state.runs.push(Run { id: "$i", project: "p$i", state: "running" }) }
+    assert height(m) <= 500.0 && height(m) > 500.0 - ROW - FOOTER_LINE
+}

@@ -1,0 +1,71 @@
+/// Everything the panel shows, and what a click on a run's button does to it.
+namespace panel
+
+pub struct Model {
+    pub state: State = State {}
+    pub mac: Mac = Mac {}
+    pub others: Vec<Other> = []
+    pub armed: Option<Arm> = .None
+    /// Runs shown as stopping, from the click until they are gone.
+    pub stopping: Vec<Target> = []
+    /// Runs whose button was clicked and not looked at yet.
+    pub clicked: Vec<Target> = []
+    pub paints: Vec<Paint> = []
+    /// The last ten minutes of this Mac, the oldest first.
+    pub history: Vec<Sample> = []
+    /// What `panel.json` holds.
+    pub spots: Vec<Spot> = []
+    /// A card was turned on or off and nobody did it yet.
+    pub switched: bool = false
+    /// What was done to a desktop card and not looked at yet.
+    pub handled: Vec<Handling> = []
+    pub dark: bool = true
+    /// How tall the panel may become on this screen.
+    pub tallest: f32 = PANEL_MAX
+    /// The person asked macOS for less motion.
+    pub still: bool = false
+    pub open: bool = false
+    pub quit: bool = false
+}
+
+pub fn Model.shows(m: Model, who: Target) -> bool {
+    if who.host == "" { return m.state.has(who.id) }
+    for o in m.others { if o.host == who.host { return o.state.has(who.id) } }
+    false
+}
+
+/// One Mac, `mac` empty for this one, as if it were another.
+pub fn Model.look_at(m: Model, mac: str) -> Other {
+    if mac == "" { return Other { host: "", reach: .Live, mac: m.mac, state: m.state.clone() } }
+    for o in m.others { if o.host == mac { return o.clone() } }
+    Other { host: mac.clone() }
+}
+
+pub fn Model.is_armed(m: Model, who: Target) -> bool {
+    if m.armed is .Some(a) { a.who == who } else { false }
+}
+
+/// The first click on a run's button arms it. A second one while it is armed answers true: end the run.
+/// The second half of a double-click is not a second thought, so it changes nothing.
+pub fn Model.click(mut m: Model, who: Target, now_ns: u64) -> bool {
+    if m.armed is .Some(a) { if a.who == who && now_ns < a.until_ns - ARMED_NS + DOUBLE_CLICK_NS { return false } }
+    let sure = if m.armed is .Some(a) { a.who == who && now_ns < a.until_ns } else { false }
+    if sure { m.stopping.push(who.clone()) }
+    m.armed = if sure { .None } else { .Some(Arm { who: who.clone(), until_ns: now_ns + ARMED_NS }) }
+    sure
+}
+
+/// Forgets what was armed too long ago, and the runs that are gone. True when a button went back.
+pub fn Model.settle(mut m: Model, now_ns: u64) -> bool {
+    let left: Vec<Target> = []
+    for who in m.stopping { if m.shows(who) { left.push(who.clone()) } }
+    m.stopping = move left
+    let over = if m.armed is .Some(a) { now_ns >= a.until_ns || !m.shows(a.who) } else { false }
+    if over { m.armed = .None }
+    over
+}
+
+/// How long until the armed button goes back, in milliseconds.
+pub fn Model.armed_ms(m: Model, now_ns: u64) -> u64 {
+    if m.armed is .Some(a) { (a.until_ns - std.num.min(now_ns, a.until_ns)) / 1_000_000 + 1 } else { std.u64.MAX }
+}

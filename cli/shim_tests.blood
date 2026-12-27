@@ -1,0 +1,25 @@
+namespace taarof
+
+test "finds the program behind a shim, never itself" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/shims")?
+        std.sys.Fs.make_dir_all("/bin")?
+        std.sys.write_text("/bin/taarof", "")?
+        std.sys.write_text("/bin/go", "")?
+        std.sys.Fs.symlink("/bin/taarof", "/shims/go")?
+        assert real_program("go", "/none:/shims:/bin", "/bin/taarof") == Option.Some("/bin/go")
+        assert real_program("go", "/shims", "/bin/taarof") is .None
+        std.sys.Fs.make_dir_all("/other")?
+        std.sys.write_text("/other/taarof", "")?
+        std.sys.Fs.symlink("/other/taarof", "/other/go")?
+        assert real_program("go", "/shims:/other:/bin", "/bin/taarof") == Option.Some("/bin/go")
+    }
+}
+
+test "reads a running process as the command someone typed" {
+    assert as_command(["node", "/x/node_modules/vitest/vitest.mjs", "run"]) == ["vitest", "run"]
+    assert as_command(["/opt/homebrew/bin/go", "test", "./..."]) == ["go", "test", "./..."]
+    assert as_command(["/bin/sh", "-c", "sleep 1"]) == ["sleep 1"]
+    assert as_command(["node"]).len() == 0
+    assert as_command(["node (vitest)", "", ""]) == ["vitest"]
+}

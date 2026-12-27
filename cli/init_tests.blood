@@ -1,0 +1,101 @@
+namespace taarof
+
+const BEFORE: str = """
+    {
+      "model": "x",
+      "n": 1.50,
+      "hooks": {
+        "PreToolUse": [
+          {
+            "matcher": "Bash"
+          }
+        ],
+        "SessionStart": [
+          {
+            "matcher": "startup"
+          }
+        ]
+      }
+    }
+
+    """
+
+test "our hook joins the others in Claude's settings, once, and leaves without a trace" {
+    let on = claude_settings(BEFORE, "/b/taarof", true) ?? ""
+    assert on.contains("'/b/taarof' hook claude") && on.contains("\"startup\"") && on.contains("1.50") && on.contains("PreToolUse")
+    assert claude_settings(on, "/b/taarof", true) == .Some(on.clone())
+    assert claude_settings(on, "/b/taarof", false) == .Some(BEFORE)
+    // An update may have moved the program.
+    let moved = claude_settings(on, "/c/taarof", true) ?? ""
+    assert moved.contains("'/c/taarof'") && !moved.contains("/b/taarof")
+}
+
+test "settings that are empty get a hook, settings that are broken are left alone" {
+    let on = claude_settings("", "/b/taarof", true) ?? ""
+    assert claude_settings(on, "/b/taarof", false) == .Some("{}\n")
+    assert claude_settings("{\"a\": 1,,}", "/b/taarof", true) is .None
+    assert claude_settings("[1]", "/b/taarof", true) is .None
+}
+
+test "a shell's start file gets one line, at its end, and loses only that" {
+    let mine = "export A=1\n# no newline"
+    let on = shell_file(mine, "export PATH=x", true)
+    assert on == "export A=1\n# no newline\nexport PATH=x # taarof\n"
+    assert shell_file(on, "export PATH=y", true) == "export A=1\n# no newline\nexport PATH=y # taarof\n"
+    assert shell_file(on, "", false) == "export A=1\n# no newline\n"
+    assert shell_file("", "l", true) == "l # taarof\n" && shell_file("a\n", "", false) == "a\n"
+}
+
+test "links only for programs that are here, and functions for what an environment hides" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("TAAROF_HOME", "/s")
+        std.sys.Env.Test.set("PATH", "/bin")
+        std.sys.Fs.make_dir_all("/bin")?
+        for name in ["taarof", "go", "python3"] { std.sys.write_text("/bin/$name", "")? }
+        refresh_links("/s", "/bin/taarof")
+        assert std.sys.Fs.resolve("/s/gates/links/go")? == "/bin/taarof"
+        assert !std.sys.Fs.exists("/s/gates/links/pnpm")? && !std.sys.Fs.exists("/s/gates/links/python3")?
+        let lines = std.text.join(agent_lines("/s"), "\n")
+        assert lines.contains("export PATH=\"/s/gates/links:$${PATH//")
+        assert lines.contains("pytest() {") && lines.contains("python3() { \"/s/gates/front/python3\" \"$$@\"; }")
+        assert !lines.contains("python() {")
+    }
+}
+
+test "a tool file cannot put code into a shell" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("TAAROF_HOME", "/s")
+        std.sys.Fs.make_dir_all("/s/settings/tools")?
+        std.sys.write_text("/s/settings/tools/x.json", "{\"programs\": [\"a b\"], \"in_front\": [\"a;evil\", \"..\", \"-x\"], \"heavy\": [\"*\"]}")?
+        let lines = std.text.join(agent_lines("/s"), "\n")
+        assert !lines.contains("evil") && !lines.contains("..") && !lines.contains("-x")
+    }
+}
+
+test "what init sets up, it can take back, and only that" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/u")
+        std.sys.Env.Test.set("TAAROF_HOME", "/s")
+        for dir in ["/u/.claude", "/u/.config/opencode", "/s/runs", "/s/gates/links", "/s/mine", "/b"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/u/.claude/settings.json", BEFORE)?
+        std.sys.write_text("/u/.zshrc", "export MINE=1\n")?
+        std.sys.write_text("/u/.zshenv", "export PATH=/first:$$PATH\n")?
+        std.sys.write_text("/b/taarof", "")?
+        std.sys.write_text("/b/taarof-panel", "")?
+        std.sys.Fs.symlink("/u/.claude", "/s/gates/links/elsewhere")?
+        let all = Wants { claude: true, opencode: true, terminal: true, panel: true }
+        for c in changes_for("/s", "/b/taarof", all)? { assert apply(c) }
+        assert changes_for("/s", "/b/taarof", all)?.is_empty()
+        assert std.sys.Fs.read_text("/u/.zshenv")?.contains("/s/gates/links")
+        assert std.sys.Fs.read_text("/u/.zshrc")?.contains("/s/gates/links") && !std.sys.Fs.exists("/u/.bashrc")?
+
+        for c in changes_for("/s", "/b/taarof", Wants {})? { assert apply(c) }
+        for path in ours("/s") { remove_tree(path) }
+        assert std.sys.Fs.read_text("/u/.claude/settings.json")? == BEFORE
+        assert std.sys.Fs.read_text("/u/.zshrc")? == "export MINE=1\n"
+        assert !std.sys.Fs.exists("/u/.config/opencode/plugins/taarof.js")?
+        assert !std.sys.Fs.exists("/u/Library/LaunchAgents/taarof.panel.plist")?
+        // Another's folder beside ours stays, and so does what a link among ours led to.
+        assert std.sys.Fs.exists("/s/mine")? && !std.sys.Fs.exists("/s/runs")? && !std.sys.Fs.exists("/s/gates")?
+    }
+}

@@ -1,0 +1,142 @@
+/// What heavy work did on this Mac lately.
+namespace taarof
+
+const DAY_MS: u64 = 86_400_000
+const SHORT_RUN_MS: u64 = 10_000
+const TOP: u64 = 6
+
+/// macOS empties `/tmp`, so the logs are copied to a lasting place by every run that may write there.
+/// An agent's sandbox forbids it, and then a later run does it.
+pub fn kept_logs(root: str) -> str needs { std.sys.Env } {
+    "${lasting(root)}/log"
+}
+
+pub fn keep_logs(root: str) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let to = kept_logs(root)
+    std.sys.Fs.make_dir_all(to) ?? ()
+    for entry in std.sys.Fs.list("$root/log") ?? [] {
+        let text = std.sys.Fs.read_text("$root/log/${entry.name}") ?? ""
+        // A restart empties `/tmp` in the middle of a day. The first line tells the two halves apart.
+        let path = "$to/${path_hash(first_line(text))}-${entry.name}"
+        let have = if (try std.sys.Fs.stat(path)).ok() is .Some(s) { s.len } else { 0 }
+        if text.len() > have { save(path, text) }
+    }
+    drop_old_logs(to, "$root/log")
+}
+
+/// Logs hold whole command lines, so they are not kept for ever.
+const LOG_DAYS: i64 = 30
+
+priv fn drop_old_logs(kept: str, fresh: str) needs { std.sys.Clock, std.sys.Fs } {
+    let oldest = day_name(LOG_DAYS)
+    for dir in [kept.clone(), fresh.clone()] {
+        for entry in std.sys.Fs.list(dir) ?? [] {
+            // `a1b2-2026-12-27.jsonl`: the date is what stands before the ending.
+            let stem = entry.name.split(".")[0].clone()
+            if stem.len() < 10 { continue }
+            let day: view str = stem[stem.floor_char_boundary(stem.len() - 10)..]
+            if (try std.time.parse_date(day)).is_ok() && day < oldest { std.sys.Fs.remove("$dir/${entry.name}") ?? () }
+        }
+    }
+}
+
+priv fn first_line(text: str) -> str {
+    for l in text.lines() { return l.clone() }
+    ""
+}
+
+/// Every different line of the files that end in `suffix`, here and in the lasting place.
+priv fn all_lines(root: str, suffix: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for dir in [kept_logs(root), "$root/log"] {
+        for entry in std.sys.Fs.list(dir) ?? [] {
+            if !entry.name.ends_with(suffix) { continue }
+            for l in (std.sys.Fs.read_text("$dir/${entry.name}") ?? "").lines() {
+                if seen.insert(l.clone()) { out.push(l.clone()) }
+            }
+        }
+    }
+    out
+}
+
+pub fn report(days: u64) -> str needs { machine.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let root = home()
+    let since = wall_ms() - std.num.min(days * DAY_MS, wall_ms())
+    let runs: Vec<Finished> = []
+    for l in all_lines(root, ".jsonl") {
+        let .Ok(f) = (try std.json.decode<Finished>(l)) else { continue }
+        if f.at_ms >= since { runs.push(f) }
+    }
+    let seen: Vec<str> = []
+    for l in all_lines(root, ".outside") {
+        let .Ok(s) = (try std.json.decode<Seen>(l)) else { continue }
+        if s.at_ms >= since { seen.push(s.command) }
+    }
+    summary(days, runs, seen)
+}
+
+/// The first two words, which name the kind of work: `go test`, `pnpm build`.
+pub fn kind(command: str) -> str {
+    let words = command.split_whitespace()
+    let out: Vec<str> = []
+    for w in words { if out.len() < 2 && !(out.len() == 1 && w.contains("/")) { out.push(w.clone()) } }
+    std.text.join(out, " ")
+}
+
+pub fn summary(days: u64, runs: [Finished], outside: [str]) -> str {
+    let ran_ms: u64 = 0
+    let waited_ms: u64 = 0
+    let longest_ms: u64 = 0
+    let short_waited_ms: u64 = 0
+    let failed: u64 = 0
+    let stopped: u64 = 0
+    let crowded: u64 = 0
+    let by_kind: Map<str, (u64, u64)> = Map.new()
+    for f in runs {
+        ran_ms += f.ran_ms
+        waited_ms += f.waited_ms
+        longest_ms = std.num.max(longest_ms, f.waited_ms)
+        if f.ran_ms < SHORT_RUN_MS { short_waited_ms += f.waited_ms }
+        if f.stopped { stopped += 1 } else if f.exit != 0 { failed += 1 }
+        if f.crowded { crowded += 1 }
+        let (n, ms) = by_kind.lookup(kind(f.command)) ?? (0, 0)
+        by_kind.insert(kind(f.command), (n + 1, ms + f.ran_ms))
+    }
+    let escaped: Map<str, (u64, u64)> = Map.new()
+    for c in outside {
+        let (n, _) = escaped.lookup(kind(c)) ?? (0, 0)
+        escaped.insert(kind(c), (n + 1, n + 1))
+    }
+    let through = if runs.len() + outside.len() == 0 { 100 } else { runs.len() * 100 / (runs.len() + outside.len()) }
+    let lines: Vec<str> = [
+        "taarof, last $days days"
+        "  ${runs.len()} runs, ${duration(ran_ms)} of work; $failed failed, $stopped stopped"
+        "  waited ${duration(waited_ms)} in all, ${duration(longest_ms)} at most; ${duration(short_waited_ms)} of it before runs under 10 s"
+        "  $crowded hit a timeout or were killed while the Mac was crowded"
+        "  $through% of the heavy commands seen went through taarof, ${outside.len()} did not"
+    ]
+    if !runs.is_empty() { lines.push("  most time:    ${top(by_kind, true)}") }
+    if !outside.is_empty() { lines.push("  went outside: ${top(escaped, false)}") }
+    std.text.join(lines, "\n")
+}
+
+priv fn top(m: Map<str, (u64, u64)>, with_time: bool) -> str {
+    let all: Vec<(str, u64, u64)> = []
+    for name in m.keys_view() {
+        let (n, weight) = m.lookup(name) ?? (0, 0)
+        all.push((name.clone(), n, weight))
+    }
+    all.sort_by { a, b => b.2.cmp(a.2) }
+    all.truncate(TOP)
+    let out: Vec<str> = []
+    for a in all { out.push(if with_time { "${a.0} ${duration(a.2)} (${a.1})" } else { "${a.0} (${a.1})" }) }
+    std.text.join(out, ", ")
+}
+
+/// `8 s`, `12 min`, `3.4 h`.
+pub fn duration(ms: u64) -> str {
+    if ms < 100_000 { "${ms / 1000} s" }
+    else if ms < 6_000_000 { "${ms / 60_000} min" }
+    else { "${ms / 3_600_000}.${ms % 3_600_000 / 360_000} h" }
+}

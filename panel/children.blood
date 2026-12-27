@@ -1,0 +1,158 @@
+/// The processes the panel starts: `taarof watch` on every other Mac it shows, and `taarof kill`.
+namespace panel
+
+/// Between two tries to reach a Mac, while the panel is open and while only its card is.
+const RETRY_NS: u64 = 10_000_000_000
+const RETRY_CARD_NS: u64 = 60_000_000_000
+/// `taarof watch` prints a line a second, and ssh gives up connecting after five.
+const SILENCE_NS: u64 = 10_000_000_000
+/// `taarof kill` waits for the run to go, which is given five seconds before force.
+const KILL_NS: u64 = 20_000_000_000
+/// How long quitting waits for kills already on their way.
+const LAST_KILL_NS: u64 = 5_000_000_000
+const LINE_MAX: u64 = 1_048_576
+const READS_MAX: u64 = 16
+
+/// The connection to one other Mac: one child, or none while it is lost or nobody looks. `since_ns` is when it
+/// last said something, started or was lost.
+priv linear struct Link { host: str, child: Vec<std.sys.IoChild>, said: std.bytes.Bytes, since_ns: u64 = 0 }
+
+/// Makes `m.others` and their links match the settings. What is known of a Mac that stays is kept.
+priv fn meet(mut links: Vec<Link>, mut m: Model, macs: Vec<str>) needs { std.sys.Process } {
+    m.others = [if m.others.any({ o => o.host == mac }) { m.look_at(mac) } else { Other { host: mac.clone() } } for mac in macs]
+    let i: u64 = 0
+    while i < links.len() {
+        if macs.contains(links[i].host) { i += 1 }
+        else if (try links.swap_remove(i)) is .Ok(gone) { end_link(move gone) }
+    }
+    for mac in macs {
+        let known = false
+        for i in 0..links.len() { if links[i].host == mac { known = true } }
+        if !known { links.push_linear(Link { host: mac.clone(), child: Vec.new_linear(), said: std.bytes.Bytes.new() }) }
+    }
+}
+
+priv fn end_link(move l: Link) needs { std.sys.Process } {
+    let Link { child, .. } = move l
+    child.drain_with { move it => std.sys.IoChild.abort(move it) }
+}
+
+priv linear struct Kill { who: Target, child: std.sys.IoChild, since_ns: u64 }
+
+/// `taarof` lies beside the panel, wherever both were installed.
+priv fn taarof_path() -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let dir = std.sys.Env.var_non_empty("TAAROF_BIN") ?? std.path.parent(std.sys.Process.self_path()?) ?? "."
+    "$dir/taarof"
+}
+
+/// ssh gives a command a short PATH, without the places where Homebrew or `install.sh` put `taarof`.
+const THERE_TAAROF: str = "PATH=\"$$HOME/.local/bin:/opt/homebrew/bin:$$PATH\" taarof"
+
+/// Starts `taarof WORDS` on `host`, which is empty for this Mac.
+priv fn start(host: str, words: [str], move stdout: std.sys.Stream) -> std.sys.IoChild
+    needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(if host == "" { taarof_path()? } else { "ssh" })
+    if host != "" { cmd.args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host.clone(), THERE_TAAROF] }
+    for w in words { std.sys.arg(mut cmd, w) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout, stderr: .Null, own_group: true, reset_sigpipe: true })?
+}
+
+/// Lets every connection that somebody looks at do its share of the work, and ends the others. Never waits.
+priv fn turn_all(mut links: Vec<Link>, mut m: Model) needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    for i in 0..links.len() {
+        let .Some(o) = m.others.find_index({ o => o.host == links[i].host }) else { continue }
+        if m.open || m.has_card(links[i].host) {
+            links[i].turn(mut m.others[o], if m.open { RETRY_NS } else { RETRY_CARD_NS })
+        } else {
+            links[i].hang_up()
+            links[i].since_ns = 0
+            m.others[o] = Other { host: links[i].host.clone() }
+        }
+    }
+}
+
+/// Reads what came from the other Mac, and opens the connection again some time after it was lost.
+priv fn Link.turn(mut l: Link, mut o: Other, retry_ns: u64) needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let now = std.sys.Clock.now()
+    if l.child.is_empty() {
+        if l.since_ns != 0 && now - l.since_ns < retry_ns { return }
+        l.since_ns = now
+        match move (try start(o.host, ["watch"], .Capture)) {
+            .Ok(child) => l.child.push_linear(move child)
+            .Err(_) => { o.reach = .Lost }
+        }
+        return
+    }
+    let open = l.read()
+    for line in l.take_lines() {
+        if parse_watch(line) is .Some(b) {
+            o.reach = .Live
+            o.mac = b.mac
+            o.state = b.state.clone()
+            l.since_ns = now
+        }
+    }
+    if !open || l.said.len() > LINE_MAX || now - l.since_ns >= SILENCE_NS {
+        l.hang_up()
+        o.reach = .Lost
+        o.mac = Mac {}
+        o.state = State {}
+        l.since_ns = now
+    }
+}
+
+/// The whole lines read so far. The start of the next one stays.
+priv fn Link.take_lines(mut l: Link) -> Vec<str> {
+    let all = l.said.view_of()
+    let end = all.len()
+    while end > 0 && all[end - 1] != '\n' { end -= 1 }
+    let lines = std.text.from_utf8_lossy(all[0..end]).lines()
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(all[end..all.len()])
+    l.said = move rest
+    lines
+}
+
+/// False once the connection has ended.
+priv fn Link.read(mut l: Link) -> bool {
+    for _ in 0..READS_MAX {
+        let more = try { l.child[0].read_stdout_within(mut l.said, 0)? > 0 } catch {
+            std.sys.IoError { kind, .. } => { return kind is .TimedOut }
+        }
+        if !more { return false }
+    }
+    true
+}
+
+priv fn Link.hang_up(mut l: Link) needs { std.sys.Process } {
+    if (try l.child.pop_linear()) is .Ok(child) { std.sys.IoChild.abort(move child) }
+    l.said.clear()
+}
+
+priv fn hang_up_all(move links: Vec<Link>) needs { std.sys.Process } { links.drain_with { move l => end_link(move l) } }
+
+/// Starts to end a run. When that cannot start, the button comes back.
+priv fn start_kill(mut kills: Vec<Kill>, mut m: Model, who: Target) needs { std.sys.Clock, std.sys.Env, std.sys.Process } {
+    match move (try start(who.host, ["kill", who.id.clone()], .Null)) {
+        .Ok(child) => kills.push_linear(Kill { who: who.clone(), child: move child, since_ns: std.sys.Clock.now() })
+        .Err(_) => m.stopping.retain { it => it != who }
+    }
+}
+
+/// Collects the kills that ended. One that failed gives the button back.
+priv fn reap(mut kills: Vec<Kill>, mut m: Model) needs { std.sys.Clock, std.sys.Process } {
+    let i: u64 = 0
+    while i < kills.len() {
+        let late = std.sys.Clock.now() - kills[i].since_ns >= KILL_NS
+        let exit = kills[i].child.try_wait() ?? .Some(.Unknown)
+        if exit is .None && !late {
+            i += 1
+            continue
+        }
+        if (try kills.swap_remove(i)) is .Ok(k) {
+            let Kill { who, child, .. } = move k
+            std.sys.IoChild.abort(move child)
+            if exit != .Some(.Code { code: 0 }) { m.stopping.retain { it => it != who } }
+        }
+    }
+}

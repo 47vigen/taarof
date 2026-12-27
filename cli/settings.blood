@@ -1,0 +1,42 @@
+/// What a person may change, in `~/.config/taarof/config.json`. Every part may be left out.
+namespace taarof
+
+@derive(std.Json, Eq)
+pub struct Settings {
+    /// How many whole suites, such as `task check`, may run at once. 0 is as many as fit in memory.
+    pub full_checks: u64 = 0
+    /// Beginnings of commands that are not to be caught: `pnpm lint`.
+    pub leave_alone: Vec<str> = []
+    /// Names `ssh` knows, of other Macs for the panel to show.
+    pub macs: Vec<str> = []
+}
+
+pub fn settings_dir(root: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("TAAROF_HOME") is .Some(_) { return "$root/settings" }
+    "${std.sys.Env.var("HOME") ?? ""}/.config/taarof"
+}
+
+/// A file that cannot be read changes nothing, and says so to whoever runs a command.
+pub fn read_settings(root: str) -> Settings needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = "${settings_dir(root)}/config.json"
+    let .Some(text) = (try std.sys.Fs.read_text(path)).ok() else { return Settings {} }
+    try { std.json.decode<Settings>(text)? } catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("taarof: $path is not right, so none of it is used")
+            Settings {}
+        }
+    }
+}
+
+/// True for a command a person said not to catch. An entry covers whole words: `go test` is not `go tests`.
+pub fn Settings.leaves_alone(s: Settings, args: [str]) -> bool {
+    let command = "${short_command(args)} "
+    for beginning in s.leave_alone { if beginning.trim() != "" && command.starts_with("${beginning.trim()} ") { return true } }
+    false
+}
+
+/// `TAAROF_OFF=1` in front of a command runs it as if this tool were not there.
+pub fn is_off() -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var("TAAROF_OFF") ?? ""
+    v != "" && v != "0"
+}

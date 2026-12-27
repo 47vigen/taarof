@@ -1,0 +1,153 @@
+/// A run prints into a file, and from there to whoever called it. So the end of a failed run can be
+/// searched, nothing has to run twice to be read in full, and a server that a command leaves behind
+/// does not hold its caller's pipe open.
+namespace taarof
+
+const CHUNK: u64 = 65536
+/// A pipe that polls as writable takes this much without blocking. A slow reader must not stop the
+/// controller, which shares this loop.
+const PIPE_BUF: u64 = 512
+const PASS_ON_MAX: u64 = 1_048_576
+const SEARCH_MAX: u64 = 1_048_576
+const KEEP_NS: i64 = 86_400_000_000_000
+const KEEP_BYTES: u64 = 500_000_000
+const POLLOUT: i16 = 4
+const FILE_TYPE: u16 = 0o170000
+const REGULAR: u16 = 0o100000
+
+@repr(C) @derive(Copy)
+priv struct PollFd { fd: i32, events: i16, revents: i16 }
+
+/// One file on its way to one of the caller's streams.
+pub struct Tap { pub path: str, priv from: i32, priv to: i32, priv sent: u64 = 0, priv gone: bool = false }
+
+pub struct Output { pub taps: Vec<Tap>, priv chunk: Vec<u8> }
+
+/// A person at a terminal keeps it, colors and all: then there is no file. Antigravity gives its commands
+/// a terminal too, but a dumb one.
+pub fn open_output(root: str, id: str) -> Output
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let o = Output { taps: [], chunk: Vec.filled(CHUNK, 0) }
+    let person = (std.sys.Env.var("TERM") ?? "") != "dumb"
+    if person && (std.sys.Stdio.is_tty(1) || std.sys.Stdio.is_tty(2)) { return o }
+    forget_old("$root/out")
+    o.taps.push(tap("$root/out/$id.log", 1)?)
+    if !same_target() { o.taps.push(tap("$root/out/$id.err", 2)?) }
+    o
+}
+
+priv fn tap(path: str, to: i32) -> Tap needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, [])?
+    let from = std.os.Libc.open(path, std.os.O_RDONLY | std.os.O_CLOEXEC, 0) ?? -1
+    Tap { path: path.clone(), from, to }
+}
+
+/// `2>&1`: one file keeps the order the caller would have seen.
+priv fn same_target() -> bool needs { std.os.Libc } {
+    let out = std.sys.zero_stat()
+    let err = std.sys.zero_stat()
+    if (std.os.Libc.fstat(1, mut out) ?? -1) != 0 || (std.os.Libc.fstat(2, mut err) ?? -1) != 0 { return false }
+    std.sys.stat_ino(out) == std.sys.stat_ino(err) && std.sys.stat_dev(out) == std.sys.stat_dev(err)
+}
+
+/// Where the child's own streams go.
+pub fn Output.streams(o: Output) -> (std.sys.Stream, std.sys.Stream) {
+    if o.taps.is_empty() { return (.Inherit, .Inherit) }
+    let log: std.sys.Stream = .File { path: o.taps[0].path.clone(), append: true }
+    let err: std.sys.Stream = .File { path: o.taps[o.taps.len() - 1].path.clone(), append: true }
+    (log, err)
+}
+
+/// Passes on what is new. Without `to_the_end` it stops at a reader that is busy.
+pub fn Output.pass_on(mut o: Output, to_the_end: bool) needs { Exec, std.os.Libc } {
+    for i in 0..o.taps.len() {
+        let done: u64 = 0
+        while !o.taps[i].gone && (to_the_end || done < PASS_ON_MAX) {
+            let n = (std.os.Libc.pread(o.taps[i].from, mut o.chunk, o.taps[i].sent.to_i64()) ?? 0).to_u64()
+            if n == 0 { break }
+            let written = write_some(mut o.taps[i], o.chunk.view_of()[0..n], to_the_end)
+            o.taps[i].sent += written
+            done += written
+            if written < n { break }
+        }
+    }
+}
+
+/// How much of `bytes` the reader took.
+priv fn write_some(mut t: Tap, bytes: [u8], wait: bool) -> u64 needs { Exec, std.os.Libc } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let p = PollFd { fd: t.to, events: POLLOUT, revents: 0 }
+        if Exec.poll(mut p, 1, if wait { -1 } else { 0 }) == 0 { return at }
+        let end = std.num.min(at + PIPE_BUF, bytes.len())
+        try { at += std.os.Libc.write(t.to, bytes[at..end])?.to_u64() } catch {
+            std.os.Errno { code } => if code == std.os.EPIPE {
+                t.gone = true
+                return at
+            } else if code != std.os.EAGAIN && code != std.os.EINTR {
+                // A stream that cannot be written, such as a closed one, loses its output and nothing else.
+                return bytes.len()
+            }
+        }
+    }
+    at
+}
+
+/// The caller stopped reading, as `| head` does.
+pub fn Output.reader_is_gone(o: Output) -> bool {
+    for t in o.taps { if t.gone { return true } }
+    false
+}
+
+/// The end of all that was printed.
+pub fn Output.ending(mut o: Output) -> str needs { std.os.Libc, std.sys.Fs } {
+    let end = std.bytes.Bytes.new()
+    for i in 0..o.taps.len() {
+        let size = file_size(o.taps[i].path)
+        let at = size - std.num.min(size, SEARCH_MAX)
+        while at < size {
+            let n = (std.os.Libc.pread(o.taps[i].from, mut o.chunk, at.to_i64()) ?? 0).to_u64()
+            if n == 0 { break }
+            end.push_bytes(o.chunk.view_of()[0..n])
+            at += n
+        }
+    }
+    std.text.from_utf8_lossy(end.view_of())
+}
+
+/// The caller's output goes to a file of its own, so it has everything already.
+pub fn caller_keeps_it_all() -> bool needs { std.os.Libc } {
+    let out = std.sys.zero_stat()
+    (std.os.Libc.fstat(1, mut out) ?? -1) == 0 && std.sys.stat_mode(out) & FILE_TYPE == REGULAR
+}
+
+/// The files that hold more than the caller is likely to have seen.
+pub fn Output.long_files(o: Output) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for t in o.taps { if file_size(t.path) > LONG_OUTPUT { out.push(t.path.clone()) } }
+    out
+}
+
+const LONG_OUTPUT: u64 = 4000
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)).ok() is .Some(s) { s.len } else { 0 }
+}
+
+/// Outputs older than a day go, and the oldest of too many.
+/// shortcut: one run may print any amount, cap a single file when that ever fills a disk.
+priv fn forget_old(dir: str) needs { std.sys.Clock, std.sys.Fs } {
+    let files: Vec<(i64, u64, str)> = []
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        let path = "$dir/${entry.name}"
+        if entry.kind != .File || run_pid(entry.name.replace(".log", "").replace(".err", "")) == 0 { continue }
+        if (try std.sys.Fs.stat(path)).ok() is .Some(s) { files.push((s.modified.ns, s.len, path)) }
+    }
+    files.sort_by { a, b => b.0.cmp(a.0) }
+    let oldest = std.time.wall_ns() - KEEP_NS
+    let kept: u64 = 0
+    for f in files {
+        kept += f.1
+        if f.0 < oldest || kept > KEEP_BYTES { std.sys.Fs.remove(f.2) ?? () }
+    }
+}

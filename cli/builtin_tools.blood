@@ -1,0 +1,155 @@
+/// Made by tools/embed.sh from tools/*.json. Change those, not this.
+namespace taarof
+
+pub const BUILTIN_TOOLS: [str; 13] = [
+    r##"{
+  "name": "Cargo",
+  "programs": ["cargo"],
+  "heavy": ["build", "b", "test", "t", "nextest", "check", "c", "clippy", "bench", "doc"],
+  "light": ["--version", "--list", "watch"],
+  "packages": ["add", "remove", "update", "search", "info", "new", "init"],
+  "suite": { "words": ["test", "t", "nextest"], "with": ["--workspace"] },
+  "examples": {
+    "heavy": ["cargo build --release", "cargo test", "cargo clippy --all-targets", "cargo +nightly check", "cargo nextest run"],
+    "light": ["cargo --version", "cargo add serde", "cargo fmt", "cargo new check", "cargo metadata"],
+    "suite": ["cargo test --workspace"],
+    "part": ["cargo test", "cargo build --workspace"]
+  }
+}"##,
+    r##"{
+  "name": "Go",
+  "programs": ["go"],
+  "heavy": ["test", "build", "vet"],
+  "suite": { "words": ["test"], "with": ["./..."], "without": ["-run", "-short"] },
+  "examples": {
+    "heavy": ["go test ./internal/x", "go build -o /tmp/a ./cmd/a", "go vet ./..."],
+    "light": ["go version", "go mod tidy", "go env GOROOT", "go run ./cmd/seed"],
+    "suite": ["go test ./...", "go test -race -count=1 ./..."],
+    "part": ["go test -run TestA ./...", "go test -short ./...", "go test ./internal/x"]
+  }
+}"##,
+    r##"{
+  "name": "golangci-lint",
+  "programs": ["golangci-lint"],
+  "heavy": ["*"],
+  "light": ["--version", "version", "help", "config", "cache"],
+  "examples": { "heavy": ["golangci-lint run ./..."], "light": ["golangci-lint --version", "golangci-lint config verify"] }
+}"##,
+    r##"{
+  "name": "Gradle",
+  "programs": ["gradle", "gradlew"],
+  "links": ["gradle"],
+  "heavy": ["*"],
+  "light": ["--version", "-v", "--help", "--status", "--stop", "tasks", "help", "projects", "properties", "dependencies", "init", "wrapper", "bootRun", "run", "-t", "--continuous"],
+  "start": { "flags": [{ "flag": "--max-workers" }], "unless": ["--max-workers"], "worker_mb": 900 },
+  "examples": {
+    "heavy": ["gradle build", "gradlew :app:testDebugUnitTest", "gradlew assembleDebug"],
+    "light": ["gradle --version", "gradlew tasks", "gradlew bootRun", "gradle --stop"]
+  }
+}"##,
+    r##"{
+  "name": "Maven",
+  "programs": ["mvn", "mvnw"],
+  "links": ["mvn"],
+  "heavy": ["test", "verify", "package", "install", "compile", "deploy"],
+  "light": ["--version", "-v", "--help"],
+  "examples": { "heavy": ["mvn test", "mvnw -q verify", "mvn clean install"], "light": ["mvn --version", "mvn dependency:tree", "mvn clean"] }
+}"##,
+    r##"{
+  "name": "Scripts of a Node project",
+  "programs": ["pnpm", "npm", "yarn", "bun", "bunx", "npx", "corepack", "turbo", "nx", "next", "vite"],
+  "heavy": ["test", "tests", "build", "typecheck", "tsc", "vitest", "jest", "mocha", "playwright", "e2e", "lint", "eslint", "gate"],
+  "light": ["dev", "watch", "start", "serve", "preview", "ui", "--watch", "-w", "--ui"],
+  "packages": ["add", "install", "i", "remove", "update", "why"],
+  "installs": ["install", "i", "ci", "add"],
+  "start": {
+    "env": [{ "name": "TURBO_CONCURRENCY", "most": 10 }, { "name": "NX_PARALLEL", "most": 3 }],
+    "worker_mb": 700
+  },
+  "examples": {
+    "heavy": ["pnpm test", "pnpm --filter shop test:e2e", "bun run typecheck", "bunx vitest run", "npx playwright test", "npm run build", "next build", "turbo run test lint", "corepack pnpm run test:unit", "yarn lint"],
+    "light": ["pnpm dev", "pnpm install", "pnpm add vitest", "npx playwright test --ui", "pnpm test:watch", "bun run dev:web", "npm view react version", "bunx vitest --watch", "vite preview", "npx cowsay hi"]
+  }
+}"##,
+    r##"{
+  "name": "Node test runners and compilers",
+  "programs": ["vitest", "jest", "mocha", "playwright", "tsc", "eslint"],
+  "links": [],
+  "heavy": ["*"],
+  "light": ["dev", "watch", "--watch", "-w", "--ui", "--version", "-v", "--help", "install", "show-report", "codegen", "open"],
+  "examples": {
+    "heavy": ["vitest run", "jest", "tsc --noEmit", "playwright test", "eslint ."],
+    "light": ["vitest --watch", "vitest watch", "tsc -w", "playwright install", "tsc --version", "playwright show-report"]
+  }
+}"##,
+    r##"{
+  "name": "Node's own test runner",
+  "programs": ["node"],
+  "links": [],
+  "heavy": ["--test"],
+  "light": ["--watch"],
+  "examples": { "heavy": ["node --test", "node --test test/a.test.js"], "light": ["node server.js", "node --test --watch"] }
+}"##,
+    r##"{
+  "name": "pytest, tox and nox",
+  "programs": ["pytest", "py.test", "tox", "nox"],
+  "in_front": ["pytest"],
+  "heavy": ["*"],
+  "light": ["--version", "--help", "-h", "--fixtures", "--collect-only", "--co"],
+  "examples": {
+    "heavy": ["pytest", "pytest -n auto tests/", "tox -e py313"],
+    "light": ["pytest --version", "pytest --collect-only -q"]
+  }
+}"##,
+    r##"{
+  "name": "Python and its project tools",
+  "programs": ["python", "python3", "uv", "poetry", "pdm", "hatch", "pipenv"],
+  "links": ["uv", "poetry", "pdm", "hatch", "pipenv"],
+  "in_front": ["python", "python3"],
+  "heavy": ["pytest", "unittest", "test", "tox", "nox", "mypy", "pyright"],
+  "light": ["--version", "--help"],
+  "packages": ["add", "install", "sync", "lock", "remove", "pip", "tool", "update"],
+  "installs": ["add", "install", "sync", "remove"],
+  "examples": {
+    "heavy": ["python -m pytest tests/unit", "python3 -m unittest", "uv run pytest -q", "poetry run pytest", "hatch test", "python manage.py test", "uv run mypy ."],
+    "light": ["python app.py", "uv add pytest", "uv sync", "uv pip install pytest", "poetry install", "python -m http.server", "python -m pip install pytest"]
+  }
+}"##,
+    r##"{
+  "name": "Swift packages",
+  "programs": ["swift"],
+  "heavy": ["build", "test"],
+  "light": ["--version", "--help", "package"],
+  "start": {
+    "flags": [{ "after": "build", "flag": "--jobs" }, { "after": "test", "flag": "--jobs" }],
+    "unless": ["--jobs", "-j"],
+    "worker_mb": 700
+  },
+  "examples": { "heavy": ["swift build -c release", "swift test --parallel"], "light": ["swift --version", "swift package resolve", "swift script.swift"] }
+}"##,
+    r##"{
+  "name": "Task, make and just",
+  "programs": ["task", "make", "just"],
+  "links": [],
+  "heavy": ["test", "tests", "build", "vet", "typecheck", "tsc", "vitest", "playwright", "e2e", "lint", "gate", "check"],
+  "light": ["dev", "watch", "start", "serve", "preview", "ui", "--watch", "-w", "--list", "-l", "-n"],
+  "suite": { "words": ["check", "test"] },
+  "examples": {
+    "heavy": ["task check", "task shop:test", "make build", "just e2e", "task lint"],
+    "light": ["task dev", "task --list", "make clean", "just fmt"],
+    "suite": ["task check", "task check WITH_WEB=false", "make test", "just test", "task shop:check", "env CI=1 task test"],
+    "part": ["task lint", "task test:unit", "make build", "just checkout main"]
+  }
+}"##,
+    r##"{
+  "name": "Xcode",
+  "programs": ["xcodebuild"],
+  "heavy": ["*"],
+  "light": ["-version", "-list", "-help", "-showsdks", "-showBuildSettings", "-showdestinations", "-showTestPlans", "-license", "-runFirstLaunch", "-downloadPlatform"],
+  "start": { "flags": [{ "flag": "-jobs" }], "unless": ["-jobs"], "worker_mb": 700 },
+  "examples": {
+    "heavy": ["xcodebuild -scheme App -destination platform=macOS test", "xcodebuild -scheme App", "xcodebuild archive -scheme App"],
+    "light": ["xcodebuild -version", "xcodebuild -list -json", "xcodebuild -showBuildSettings -scheme App"]
+  }
+}"##,
+]

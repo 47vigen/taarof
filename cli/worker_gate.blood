@@ -1,0 +1,208 @@
+/// The pieces that cannot be Blood, because they run inside other programs: test workers wait in them for a slot.
+/// The slot rules are those of `take_slot`.
+namespace taarof
+
+/// Loaded into every Node and Bun process of a run, through `NODE_OPTIONS` and `BUN_OPTIONS`. Only test workers
+/// do anything.
+/// - vitest, Jest and Playwright send a worker one message for each test file or group. The worker waits before it
+///   looks at that message: it has started by then, and no test's own timeout runs yet. When it answers, the slot
+///   goes to the next worker, because one that is out of work would only sit on it.
+/// - `node --test` and `bun test --parallel` load this again for each file, so there the wait is at the top.
+pub const WORKER_GATE: str = r#"'use strict'
+const outer = process.env.TAAROF_WORKER
+// What a test starts belongs to the worker that runs the test.
+if (!outer || outer === String(process.pid)) {
+  const { isMainThread, parentPort } = require('worker_threads')
+  const program = process.argv[1] || ''
+  const O_EXLOCK = 0x20
+  let fs, dir, nap
+  let held = -1
+
+  const read = path => { try { return Number(fs.readFileSync(path, 'utf8')) || 0 } catch { return 0 } }
+  const alive = pid => { try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
+
+  // Turborepo passes only the variables it knows, so there the run is found among the parents.
+  const findRun = () => {
+    if (process.env.TAAROF_RUN) return process.env.TAAROF_RUN
+    try {
+      const parents = new Map(require('child_process').execFileSync('/bin/ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' })
+        .trim().split('\n').map(line => line.trim().split(/\s+/)))
+      for (let pid = String(process.ppid); pid && pid !== '1' && pid !== '0'; pid = parents.get(pid)) {
+        const run = '/private/tmp/taarof-' + process.getuid() + '/runs/' + pid
+        if (fs.existsSync(run + '/limit')) return run
+      }
+    } catch {}
+    return ''
+  }
+
+  const begin = () => {
+    fs = require('fs')
+    nap = new Int32Array(new SharedArrayBuffer(4))
+    dir = findRun()
+    process.env.TAAROF_WORKER = String(process.pid)
+  }
+
+  const takeSlot = () => {
+    const flags = fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_NONBLOCK | O_EXLOCK
+    const until = Date.now() + 300000
+    while (dir && held < 0 && Date.now() < until && fs.existsSync(dir + '/limit')) {
+      const limit = read(dir + '/limit')
+      for (let i = 0, working = 0; working < limit; i++) {
+        const slot = dir + '/slot.' + i
+        try {
+          held = fs.openSync(slot, flags, 0o600)
+          fs.writeSync(held, process.pid + '        ', 0)
+          return
+        } catch (e) { if (e.code !== 'EAGAIN' && e.code !== 'EWOULDBLOCK') return }
+        const owner = read(slot)
+        if (!owner || alive(owner)) working++
+      }
+      Atomics.wait(nap, 0, 0, 30)
+    }
+  }
+
+  const giveBack = () => {
+    if (held < 0) return
+    try { fs.writeSync(held, '0         ', 0); fs.closeSync(held) } catch {}
+    held = -1
+  }
+
+  let jestTests = false
+  const tools = [
+    {
+      worker: /\/vitest\/dist\/workers\//,
+      starts: m => m.__vitest_worker_request__ && (m.type === 'run' || m.type === 'collect'),
+      ends: m => m.__vitest_worker_response__ && m.type === 'testfileFinished'
+    },
+    {
+      // Others use Jest's workers too, and some of them give up on one that is slow to answer.
+      worker: /\/node_modules\/jest-worker\/build\/.*processChild\.js$/,
+      starts: m => {
+        if (m[0] === 0) jestTests = /\/jest-runner\//.test(m[2])
+        return jestTests && m[0] === 1
+      },
+      ends: m => m[0] === 0 || m[0] === 1 || m[0] === 2
+    },
+    {
+      worker: /\/playwright\/lib\/(worker\/workerProcessEntry|common\/process)\.js$/,
+      starts: m => m.method === '__dispatch__' && m.params && m.params.method === 'runTestGroup',
+      ends: m => m.method === '__dispatch__' && m.params && m.params.method === 'done'
+    }
+  ]
+
+  const tool = isMainThread && process.send && tools.find(t => t.worker.test(program))
+  if (tool) {
+    begin()
+    const emit = process.emit
+    process.emit = function (event, message, ...rest) {
+      if (event === 'message' && message && tool.starts(message)) takeSlot()
+      return emit.call(this, event, message, ...rest)
+    }
+    const send = process.send
+    process.send = function (message, ...rest) {
+      if (message && tool.ends(message)) giveBack()
+      return send.call(this, message, ...rest)
+    }
+  } else if (isMainThread && /\/(vitest|jest)(\/|$)/.test(program)) {
+    // A thread does not know its program yet when this is loaded.
+    process.env.TAAROF_THREADS = String(process.pid)
+  } else if (!isMainThread && parentPort && process.env.TAAROF_THREADS === String(process.pid)) {
+    // `on` and not `emit`: Node hands a thread its messages without calling the patched `emit`.
+    const [vitest, jest] = tools
+    const listeners = new Map()
+    const { on, off, postMessage } = parentPort
+    parentPort.on = function (event, listener) {
+      if (event !== 'message') return on.call(this, event, listener)
+      const first = message => {
+        if (message && (vitest.starts(message) || jest.starts(message))) {
+          if (!fs) begin()
+          takeSlot()
+        }
+        return listener.call(this, message)
+      }
+      listeners.set(listener, first)
+      return on.call(this, event, first)
+    }
+    parentPort.off = parentPort.removeListener = function (event, listener) {
+      return off.call(this, event, listeners.get(listener) || listener)
+    }
+    parentPort.postMessage = function (message, ...rest) {
+      if (held >= 0 && message && (vitest.ends(message) || jest.ends(message))) giveBack()
+      return postMessage.call(this, message, ...rest)
+    }
+  } else if (isMainThread && /^child/.test(process.env.NODE_TEST_CONTEXT || '')) {
+    begin()
+    // With this flag Node counts the wait as part of the test.
+    if (!process.execArgv.some(a => a.startsWith('--test-timeout'))) takeSlot()
+  } else if (isMainThread && process.env.BUN_TEST_WORKER_ID) {
+    begin()
+    takeSlot()
+    // shortcut: with --no-isolate only the first file waits, because Bun ends a hook that takes over 5 s.
+    require('bun:test').afterAll(giveBack)
+  }
+}
+"#
+
+/// Found by pytest as an installed plugin, next to the note that says so, through `PYTHONPATH`. Where a program
+/// sets that variable anew, pytest finds nothing and misses nothing. A worker of pytest-xdist holds a slot for one
+/// test at a time: between tests it may wait for work.
+pub const PYTEST_GATE: str = r#"import fcntl
+import os
+import time
+
+import pytest
+
+
+def _read(path):
+    try:
+        with open(path) as f:
+            return int(f.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+    return True
+
+
+def _take(run):
+    until = time.monotonic() + 300
+    while time.monotonic() < until and os.path.exists(run + "/limit"):
+        limit, i, working = _read(run + "/limit"), 0, 0
+        while working < limit:
+            slot = "%s/slot.%d" % (run, i)
+            try:
+                fd = os.open(slot, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            except OSError:
+                return None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.pwrite(fd, b"%-10d" % os.getpid(), 0)
+                return fd
+            except BlockingIOError:
+                os.close(fd)
+            owner = _read(slot)
+            if not owner or _alive(owner):
+                working += 1
+            i += 1
+        time.sleep(0.03)
+    return None
+
+
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_protocol():
+    run = os.environ.get("TAAROF_RUN")
+    fd = _take(run) if run and os.environ.get("PYTEST_XDIST_WORKER") else None
+    yield
+    if fd is not None:
+        os.pwrite(fd, b"%-10d" % 0, 0)
+        os.close(fd)
+"#
+pub const PYTEST_NOTE: str = "[pytest11]\ntaarof = taarof_pytest\n"
+pub const PYTEST_ABOUT: str = "Metadata-Version: 2.1\nName: taarof-pytest\nVersion: 1\n"

@@ -1,0 +1,159 @@
+/// How agents come to run this tool without knowing it: its links stand first in the PATH of their shells. The
+/// commands themselves stay as they were typed, so a person's rules about allowed commands still fit them.
+namespace taarof
+
+/// `~/.local/share/taarof`, or a folder of a test's own.
+pub fn share_dir(root: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("TAAROF_HOME") is .Some(_) { "$root/gates" } else { "${std.sys.Env.var("HOME") ?? ""}/.local/share/taarof" }
+}
+
+pub fn links_dir(root: str) -> str needs { std.sys.Env } { "${share_dir(root)}/links" }
+priv fn front_dir(root: str) -> str needs { std.sys.Env } { "${share_dir(root)}/front" }
+
+/// Where this program can be found also after an update. Homebrew's own path holds the version.
+pub fn lasting_path(root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let me = std.sys.Process.self_path() ?? ""
+    let real = std.sys.Fs.resolve(me) ?? me.clone()
+    let links = links_dir(root)
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        for name in ["taarof", "heavy"] {
+            if dir != "" && dir != links && (std.sys.Fs.resolve("$dir/$name") ?? "") == real { return "$dir/$name" }
+        }
+    }
+    real
+}
+
+/// Links for every known program that is here. A link without its program would tell a script that the program is
+/// installed. Nothing is taken away, because another session may have a longer PATH.
+pub fn refresh_links(root: str, me: str) needs { std.sys.Env, std.sys.Fs } {
+    let links = links_dir(root)
+    let front = front_dir(root)
+    let path = std.sys.Env.var("PATH") ?? ""
+    let real = std.sys.Fs.resolve(me) ?? me.clone()
+    std.sys.Fs.make_dir_all(links) ?? ()
+    std.sys.Fs.make_dir_all(front) ?? ()
+    for t in load_tools(root).list {
+        for name in t.links ?? t.programs {
+            if safe_name(name) && real_program(name, path, real) is .Some(_) { let _ = links_to("$links/$name", me, real) }
+        }
+        for name in t.in_front { if safe_name(name) { let _ = links_to("$front/$name", me, real) } }
+    }
+}
+
+/// The names come from files a person wrote, and go into file names and into shell code.
+priv fn safe_name(name: str) -> bool {
+    for b in std.bytes.of_str(name) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    name != "" && !name.starts_with(".") && !name.starts_with("-")
+}
+
+/// What puts the links first in PATH, in bash and zsh.
+pub fn path_line(root: str) -> str needs { std.sys.Env } {
+    let links = links_dir(root)
+    "export PATH=\"$links:$${PATH//\"$links:\"/}\""
+}
+
+/// What an agent's shell reads before each command. Activating a Python environment puts its programs before the
+/// links, so those are functions, which come before everything. `pytest` is mostly found only then; a program that
+/// is not here at all gets no function, or `command -v python` would find one.
+pub fn agent_lines(root: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let lines: Vec<str> = [path_line(root)]
+    let path = std.sys.Env.var("PATH") ?? ""
+    for t in load_tools(root).list {
+        for name in t.in_front {
+            if !safe_name(name) || !(t.heavy.contains("*") || real_program(name, path, "") is .Some(_)) { continue }
+            lines.push("$name() { \"${front_dir(root)}/$name\" \"$$@\"; }")
+        }
+    }
+    lines
+}
+
+/// `taarof hook claude`, which Claude Code runs when a session starts. It names a file that its shells read.
+pub fn claude_hook(root: str) -> u8 needs { Exec, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(file) = std.sys.Env.var_non_empty("CLAUDE_ENV_FILE") else { return 0 }
+    refresh_links(root, lasting_path(root))
+    let text = std.text.join(agent_lines(root), "\n")
+    // Other hooks write to it at the same time, so this only ever adds.
+    if !(std.sys.Fs.read_text(file) ?? "").contains(text) { append(file, text, 0) }
+    0
+}
+
+/// `~/.claude/settings.json` with our hook in it, or without. `.None` when the text is no JSON object.
+pub fn claude_settings(text: str, me: str, on: bool) -> Option<str> {
+    let read = try std.json.Value.parse(if text.trim() == "" { "{}" } else { text })
+    let .Ok(all) = read else { return .None }
+    if !all.is_object() { return .None }
+    let hooks = all.get("hooks") ?? std.json.object().finish()
+    let kept: Vec<std.json.Value> = []
+    if (try hooks.get("SessionStart")) is .Ok(list) {
+        for i in 0..list.len() {
+            let .Ok(entry) = (try list.at(i)) else { continue }
+            if !is_our_hook(entry) { kept.push(entry) }
+        }
+    }
+    if on {
+        let .Ok(ours) = (try std.json.Value.parse(
+            "{\"hooks\":[{\"type\":\"command\",\"command\":${std.json.encode("'$me' hook claude")}}]}"
+        )) else { return .None }
+        kept.push(ours)
+    }
+    let starts: Option<std.json.Value> = if kept.is_empty() { .None } else { .Some(.List { items: kept.items }) }
+    let new_hooks = with_member(hooks, "SessionStart", starts)
+    let next = with_member(all, "hooks", if new_hooks.len() == 0 { .None } else { .Some(new_hooks) })
+    .Some("${std.json.encode_pretty(next)}\n")
+}
+
+priv fn is_our_hook(entry: std.json.Value) -> bool {
+    let text = entry.encode()
+    text.contains("taarof") && text.contains(" hook claude")
+}
+
+/// `object` with `key` set to `value`, in its old place, or gone.
+priv fn with_member(object: std.json.Value, key: str, value: Option<std.json.Value>) -> std.json.Value {
+    let out = std.json.object()
+    let done = false
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { out.push(keys[i], values[i]) }
+            else if value is .Some(v) && !done { out.push(key, v) }
+            if keys[i] == key { done = true }
+        }
+    }
+    if value is .Some(v) && !done { out.push(key, v) }
+    out.finish()
+}
+
+/// OpenCode loads this. Its second version calls `setup`, its first one `server`.
+pub fn opencode_plugin(me: str, links: str) -> str {
+    """
+    // Made by `taarof init`, which also removes it. Puts the links that catch heavy commands first in PATH.
+    import { execFile } from 'node:child_process'
+    const links = ${std.json.encode(links)}
+    const put = env => {
+      const path = env.PATH ?? process.env.PATH ?? ''
+      env.PATH = [links, ...path.split(':').filter(dir => dir !== links)].join(':')
+    }
+    execFile(${std.json.encode(me)}, ['hook', 'links'], () => {})
+    export default {
+      id: 'taarof',
+      setup: ctx => ctx.shell?.hook('create.before', event => put(event.env)),
+      server: async () => ({ 'shell.env': async (_input, output) => put(output.env) }),
+    }
+
+    """
+}
+
+/// Marks our line in a shell's start file.
+const MARK: str = " # taarof"
+
+/// A shell's start file with our line at its end, or without it.
+pub fn shell_file(text: str, line: str, on: bool) -> str {
+    let kept: Vec<str> = []
+    for l in text.split("\n") { if !l.ends_with(MARK) { kept.push(l.clone()) } }
+    let rest = std.text.join(kept, "\n")
+    if !on { return rest }
+    let gap = if rest == "" || rest.ends_with("\n") { "" } else { "\n" }
+    "$rest$gap$line$MARK\n"
+}

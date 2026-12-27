@@ -1,0 +1,16 @@
+{
+  "name": "Scripts of a Node project",
+  "programs": ["pnpm", "npm", "yarn", "bun", "bunx", "npx", "corepack", "turbo", "nx", "next", "vite"],
+  "heavy": ["test", "tests", "build", "typecheck", "tsc", "vitest", "jest", "mocha", "playwright", "e2e", "lint", "eslint", "gate"],
+  "light": ["dev", "watch", "start", "serve", "preview", "ui", "--watch", "-w", "--ui"],
+  "packages": ["add", "install", "i", "remove", "update", "why"],
+  "installs": ["install", "i", "ci", "add"],
+  "start": {
+    "env": [{ "name": "TURBO_CONCURRENCY", "most": 10 }, { "name": "NX_PARALLEL", "most": 3 }],
+    "worker_mb": 700
+  },
+  "examples": {
+    "heavy": ["pnpm test", "pnpm --filter shop test:e2e", "bun run typecheck", "bunx vitest run", "npx playwright test", "npm run build", "next build", "turbo run test lint", "corepack pnpm run test:unit", "yarn lint"],
+    "light": ["pnpm dev", "pnpm install", "pnpm add vitest", "npx playwright test --ui", "pnpm test:watch", "bun run dev:web", "npm view react version", "bunx vitest --watch", "vite preview", "npx cowsay hi"]
+  }
+}

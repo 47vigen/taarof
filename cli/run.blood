@@ -1,0 +1,419 @@
+/// Starts a command when it may, watches it, and passes on what it prints.
+namespace taarof
+
+const TICK_NS: u64 = 1_000_000_000
+/// How often a signal for the command is noticed.
+const WAKE_NS: u64 = 100_000_000
+/// A run takes about this long to reach the memory it needs.
+const YOUNG_MS: u64 = 15_000
+const FIRST_WORKER_MB: u64 = 200
+const EXIT_STOPPED: u8 = 143
+/// What a shell reports for a command that wrote to a closed pipe.
+const EXIT_UNREAD: u8 = 141
+const STOPPED: str = "taarof: somebody stopped this run, it did not fail by itself. Ask before you start it again."
+/// What `run.json` holds: the public part, and what the controller needs to share the machine.
+@derive(std.Json)
+pub struct RunFile { pub run: RunState, pub worker_mb: u64, pub need_mb: u64 = 0 }
+
+/// The checkout `dir` is in, or `dir` itself outside one.
+pub fn checkout(dir: str) -> str needs { std.sys.Fs } {
+    let root = dir.clone()
+    while root.len() > 1 && !(std.sys.Fs.exists("$root/.git") ?? false) { root = std.path.parent(root) ?? "/" }
+    if root.len() > 1 { root } else { dir.clone() }
+}
+
+/// `product/repo` of the checkout `dir` is in, or the end of `dir` outside one.
+pub fn project_name(dir: str) -> str needs { std.sys.Fs } {
+    let at = checkout(dir)
+    let name = std.path.file_name(at) ?? "/"
+    let above = std.path.file_name(std.path.parent(at) ?? "") ?? ""
+    if above == "" { name } else { "$above/$name" }
+}
+
+/// The command without the path of its program, for people.
+pub fn short_command(args: [str]) -> str {
+    let words: Vec<str> = args.to_vec()
+    words[0] = std.path.file_name(args[0]) ?? args[0].clone()
+    std.text.join(words, " ")
+}
+
+/// A name for a file about `text`.
+pub fn path_hash(text: str) -> u64 {
+    let hash: u64 = 14695981039346656037
+    for b in std.bytes.of_str(text) { hash = (hash ^ b.to_u64()).wrapping_mul(1099511628211) }
+    hash
+}
+
+/// Where the highest memory of this command in this project is kept.
+pub fn peak_path(root: str, project: str, command: str) -> str { "$root/peak/${path_hash("$project $command")}" }
+
+/// The files that other programs load into their workers. `.None` is one that could not be written.
+pub struct Gates { pub worker: Option<str> = .None, pub python: Option<str> = .None, pub rustc: Option<str> = .None }
+
+/// Writes the gates where they are not already. They are not in the state folder, where a command in a sandbox
+/// could change what a process outside it loads. A run inside a sandbox cannot write them either, and goes
+/// without when no other run did. The path has no space, because not every program that reads `NODE_OPTIONS`
+/// knows quotes.
+pub fn ready_gates(root: str, me: str, here: str) -> Gates needs { std.sys.Env, std.sys.Fs } {
+    let dir = share_dir(root)
+    let note = "$dir/python/taarof_pytest-1.dist-info"
+    let python = is_ready("$dir/python", "taarof_pytest.py", PYTEST_GATE)
+        && is_ready(note, "METADATA", PYTEST_ABOUT) && is_ready(note, "entry_points.txt", PYTEST_NOTE)
+    Gates {
+        worker: if is_ready(dir, "worker_gate.cjs", WORKER_GATE) { .Some("$dir/worker_gate.cjs") } else { .None }
+        python: if python { .Some("$dir/python") } else { .None }
+        rustc: if !wraps_rustc(here) && links_to("$dir/$RUSTC_GATE", me, me) { .Some("$dir/$RUSTC_GATE") } else { .None }
+    }
+}
+
+/// Makes `path` a link to `me`, unless it already leads to `real`, the file behind it.
+pub fn links_to(path: str, me: str, real: str) -> bool needs { std.sys.Fs } {
+    if (std.sys.Fs.resolve(path) ?? "") == real { return true }
+    std.sys.Fs.remove(path) ?? ()
+    std.sys.Fs.symlink(me, path) ?? ()
+    (std.sys.Fs.resolve(path) ?? "") == real
+}
+
+/// Cargo takes one wrapper only, so somebody's own, such as sccache, stays.
+pub fn wraps_rustc(here: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("RUSTC_WRAPPER") is .Some(w) && !w.ends_with("/$RUSTC_GATE") { return true }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let files: Vec<str> = ["${std.sys.Env.var_non_empty("CARGO_HOME") ?? "$home/.cargo"}/config"]
+    let dir = here.clone()
+    while dir != "" && dir != "/" {
+        files.push("$dir/.cargo/config")
+        dir = std.path.parent(dir) ?? ""
+    }
+    for f in files {
+        for name in [f.clone(), "$f.toml"] { if (std.sys.Fs.read_text(name) ?? "").contains("rustc-wrapper") { return true } }
+    }
+    false
+}
+
+priv fn is_ready(dir: str, name: str, text: str) -> bool needs { std.sys.Fs } {
+    let path = "$dir/$name"
+    if (std.sys.Fs.read_text(path) ?? "") == text { return true }
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    save(path, text)
+    (std.sys.Fs.read_text(path) ?? "") == text
+}
+
+/// `value` with `more` after it, once.
+priv fn joined(value: str, between: str, more: str) -> str {
+    if value == "" { more.clone() } else if value.contains(more) { value.clone() } else { "$value$between$more" }
+}
+
+/// The environment that puts the gates in front of the workers, however deep they start.
+pub fn gated_env(gates: Gates, dir: str, me: str) -> Vec<str> needs { std.sys.Env } {
+    let ours: Vec<(str, str)> = [("TAAROF_RUN", dir.clone())]
+    let go = std.sys.Env.var("GOFLAGS") ?? ""
+    ours.push(("GOFLAGS", if go.contains("-exec") { go } else { joined(go, " ", "'-exec=$me gate'") }))
+    if gates.worker is .Some(path) {
+        ours.push(("NODE_OPTIONS", joined(std.sys.Env.var("NODE_OPTIONS") ?? "", " ", "--require=$path")))
+        ours.push(("BUN_OPTIONS", joined(std.sys.Env.var("BUN_OPTIONS") ?? "", " ", "--preload=$path")))
+    }
+    if gates.python is .Some(path) { ours.push(("PYTHONPATH", joined(std.sys.Env.var("PYTHONPATH") ?? "", ":", path))) }
+    if gates.rustc is .Some(path) { ours.push(("RUSTC_WRAPPER", path.clone())) }
+
+    let env: Vec<str> = []
+    for (name, value) in std.sys.Env.vars() {
+        // A worker of an ended run may have left its mark on what it started.
+        if name == "TAAROF_WORKER" || name == "TAAROF_THREADS" { continue }
+        let replaced = false
+        for (n, _) in ours { if n == name { replaced = true } }
+        if !replaced { env.push("$name=$value") }
+    }
+    for (name, value) in ours { env.push("$name=$value") }
+    env
+}
+
+/// The run this command is part of. Turborepo passes on only the variables it knows, so without a name the run
+/// is looked for among the parents. A server started by an ended run still carries that run's name, and its
+/// commands are runs of their own.
+priv fn outer_run(root: str) -> Option<str> needs { machine.Sys, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let named = std.sys.Env.var_non_empty("TAAROF_RUN") ?? ""
+    if named != "" && (std.sys.Fs.exists("$named/limit") ?? false) { return .Some(named) }
+    let pid = machine.parent_of(std.sys.Process.pid().to_i32())
+    while pid > 1 {
+        let dir = "$root/runs/$pid"
+        if std.sys.Fs.exists("$dir/limit") ?? false { return .Some(dir) }
+        pid = machine.parent_of(pid)
+    }
+    .None
+}
+
+/// Runs `args` and answers its exit status. Fails only before the command has started, so that a caller
+/// may still run it without this tool.
+pub fn run(args: [str]) -> u8
+    needs { Exec, machine.Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio }
+    fails { std.Malformed, std.sys.IoError } {
+    let root = home()
+    // Already inside a run: its limit covers this command too.
+    if outer_run(root) is .Some(dir) {
+        if std.sys.Env.var_non_empty("TAAROF_RUN") is .None { 
+            let me = std.sys.Process.self_path()?
+            set_env(gated_env(ready_gates(root, me, std.sys.Fs.resolve(".")?), dir, me))?
+        }
+        become(args)?
+        std.sys.Stdio.eprintln("taarof: cannot run ${args[0]}")
+        return 127
+    }
+    let id = "${std.sys.Process.pid()}"
+    let dir = "$root/runs/$id"
+    open_home(root)?
+    std.sys.Fs.make_dir_all(dir)?
+    let here = std.sys.Fs.resolve(".")?
+    let me_path = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+    let gates = ready_gates(root, me_path, here)
+    let project = project_name(here)
+    let command = short_command(args)
+    let peak_file = peak_path(root, project, command)
+    let peak = read_peak(peak_file)
+    let me = RunFile {
+        run: RunState {
+            id: id.clone(), project: project.clone(), command: command.clone(), state: "waiting", elastic: false,
+            live: 0, limit: 0, trend: 0, mb: 0, started_ms: wall_ms(), note: ""
+        }
+        worker_mb: FIRST_WORKER_MB
+        need_mb: peak.need_mb()
+    }
+    // A program that was installed after `taarof init` is caught from the next run on.
+    if std.sys.Fs.exists(links_dir(root)) ?? false { refresh_links(root, lasting_path(root)) }
+    let tools = load_tools(root)
+    for path in tools.broken { std.sys.Stdio.eprintln("taarof: $path is not right, so it is not used") }
+    let ticks = Ticks { cpu: machine.cpu(), control: -1, swap_mb: machine.memory().swap_mb }
+    let .Some(start) = wait_to_start(root, dir, mut me, mut ticks, tools, args, here) else {
+        forget_run(dir)
+        std.sys.Stdio.eprintln(STOPPED)
+        return EXIT_STOPPED
+    }
+
+    let elastic: u64 = 0
+    for r in read_runs(root) { if r.run.elastic && r.run.id != id { elastic += 1 } }
+    save("$dir/limit", "${start_limit(ticks.room(), FIRST_WORKER_MB, elastic)}")
+
+    let output = open_output(root, id)?
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+    errdefer std.sys.SignalWatcher.close(move watcher) ?? ()
+    let (to_out, to_err) = output.streams()
+    let sized = tools.sized(args, ticks.room(), elastic)
+    let cmd = std.sys.command(sized[0])
+    for a in sized[1..] { std.sys.arg(mut cmd, a) }
+    let env = gated_env(gates, dir, me_path)
+    env.append_move(tools.size_env(ticks.room(), elastic))
+    cmd.env = .Some(move env)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: to_out, stderr: to_err, own_group: false, reset_sigpipe: false
+    })?
+    // From here a caller that stops reading is an answer to a write, not the end of this process.
+    std.sys.Process.ignore_sigpipe()
+    let pid = child.pid().to_i32()
+    let meter = Meter { last: Map.new() }
+    let before: [u64; 3] = [0, 0, 0]
+    let next_tick = std.perf.now_ns()
+    let typed_keys_reach_it = std.sys.Stdio.is_tty(0)
+    let stop: Option<Stop> = .None
+    let by_request = false
+    let ended: Option<std.sys.Exit> = .None
+    let exit = loop {
+        if std.perf.now_ns() >= next_tick {
+            next_tick = std.perf.now_ns() + TICK_NS
+            let pids = machine.tree(pid)
+            me.run.mb = meter.read(pids)
+            // Between two short tests a worker holds nothing. It is still at work.
+            before = [before[1], before[2], live_workers(dir, pids)]
+            me.run.live = std.num.max(before[0], std.num.max(before[1], before[2]))
+            meter.peak_live = std.num.max(meter.peak_live, me.run.live)
+            if me.run.live > 0 {
+                me.run.elastic = true
+                me.worker_mb = me.run.mb / me.run.live
+            }
+            save("$dir/run.json", std.json.encode(me))
+            ticks.turn(root)
+            meter.busy_pct_sum += ticks.cpu_pct
+            meter.looks += 1
+            if ticks.room().is_tight() { meter.tight_s += 1 }
+        }
+        if (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(s) {
+            match s {
+                .Term | .Hup => if stop is .None { stop = .Some(begin_stop(pid)) }
+                // The terminal already sent Ctrl-C to the command itself.
+                _ => if !typed_keys_reach_it { machine.send_signal(pid, s.number()) }
+            }
+        }
+        output.pass_on(false)
+        if stop is .None {
+            by_request = std.sys.Fs.exists("$dir/stop") ?? false
+            if by_request { me.run.state = "stopping" }
+            if by_request || output.reader_is_gone() { stop = .Some(begin_stop(pid)) }
+        }
+        if ended is .Some(status) {
+            if !(stop is .Some(s) && !s.is_done()) { break status }
+            std.time.sleep(std.time.nanos(WAKE_NS))
+        } else {
+            ended = child.wait_within(WAKE_NS) ?? .Some(.Unknown)
+            if stop is .Some(s) { let _ = s.is_done() }
+        }
+    }
+    let _ = std.sys.IoChild.close_exit(move child) ?? .Unknown
+    let code: u8 = match exit { .Code(c) => c, .Signal(n) => 128 + n, .Unknown => 1 }
+
+    let starved = starved_pct(meter.cpu_ns, meter.runnable_ns)
+    let ran_ms = wall_ms() - me.run.started_ms
+    // The meter misses workers that lived between two looks; the system does not.
+    let used = machine.usage(std.sys.Process.pid().to_i32()) ?? machine.Usage { mb: 0, cpu_ns: 0, runnable_ns: 0, ended_cpu_ns: 0 }
+    let others = others_pct(meter.busy_pct_sum / std.num.max(meter.looks, 1), used.ended_cpu_ns, ran_ms, machine.cores())
+    let failed = code != 0 && stop is .None
+    let cut_short = failed && (exit is .Signal(_) || hit_a_limit(output.ending(), ran_tests(command, meter.peak_live)))
+    let why: Option<str> = if cut_short { crowd(starved, others, meter.tight_s) } else { .None }
+    append_line(log_path(root), std.json.encode(Finished {
+        at_ms: wall_ms(), project, command, exit: code.to_u64(), waited_ms: start.waited_ms, ran_ms
+        peak_mb: meter.peak_mb, peak_live: meter.peak_live, starved_pct: starved, others_pct: others
+        crowded: why is .Some(_), stopped: stop is .Some(_)
+    }))
+    keep_logs(root)
+    // A run that ends before the second look, such as a cached one, says nothing about the next.
+    if stop is .None && meter.looks > 1 { save(peak_file, "${meter.peak_mb} ${meter.peak_live}") }
+    forget_run(dir)
+    // The caller is waiting for the exit status, so the last look skips the slow part.
+    ticks.turns = 1
+    ticks.turn(root)
+    // A reader may take its time with the rest. Nobody else has to wait for that.
+    ticks.release()
+    if start.lock >= 0 { unlock(start.lock) }
+    std.sys.SignalWatcher.close(move watcher) ?? ()
+    output.pass_on(true)
+
+    if by_request {
+        std.sys.Stdio.eprintln(STOPPED)
+        return EXIT_STOPPED
+    }
+    if output.reader_is_gone() { return EXIT_UNREAD }
+    if why is .Some(reasons) {
+        std.sys.Stdio.eprintln("taarof: this hit a timeout or was killed while the Mac was crowded: $reasons. It may not be your code: run it again before you change anything.")
+    }
+    if failed && !caller_keeps_it_all() {
+        for path in output.long_files() { std.sys.Stdio.eprintln("taarof: all of its output is in $path, no need to run it again to read it") }
+    }
+    code
+}
+
+/// The once-a-second duties every run shares, and the CPU reading they need.
+@derive(Copy)
+pub struct Ticks { pub cpu: machine.Cpu, pub cpu_pct: u64 = 0, pub control: i32, pub turns: u64 = 0, pub swap_mb: u64, pub calm_s: u64 = CALM_S }
+
+pub fn Ticks.room(t: Ticks) -> Room needs { machine.Sys } {
+    let m = machine.memory()
+    Room { total_mb: m.total_mb, used_mb: m.used_mb, cpu_pct: t.cpu_pct, cores: machine.cores(), calm_s: t.calm_s }
+}
+
+/// Lets another run take over.
+pub fn Ticks.release(mut t: Ticks) needs { Exec } {
+    if t.control >= 0 { unlock(t.control) }
+    t.control = -1
+}
+
+pub fn Ticks.turn(mut t: Ticks, root: str) needs { Exec, machine.Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let now = machine.cpu()
+    t.cpu_pct = now.percent_since(t.cpu)
+    t.cpu = now
+    let swap = machine.memory().swap_mb
+    t.calm_s = next_calm(t.calm_s, swap - std.num.min(t.swap_mb, swap))
+    t.swap_mb = swap
+    if t.control < 0 { t.control = try_lock("$root/controller.lock", false) }
+    if t.control < 0 { return }
+    // Reading every process's command line is the dearest thing done here.
+    control(root, t.room(), t.turns % 5 == 0)
+    t.turns += 1
+}
+
+/// `1536` MB as `1.5`.
+pub fn gb(mb: u64) -> str {
+    let tenths = (mb * 10 + 512) / 1024
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// Slots held by a process of this run. Slot numbers above the limit count too: after a cut they are still at work.
+priv fn live_workers(dir: str, pids: Vec<i32>) -> u64 needs { machine.Sys, std.sys.Fs } {
+    let live: u64 = 0
+    for i in 0..machine.cores() * 2 {
+        let owner = slot_owner(dir, i)
+        if owner > 0 && pids.contains(owner) { live += 1 }
+    }
+    live
+}
+
+/// A command that may go: how long it was held, and the lock it holds, or -1.
+@derive(Copy)
+priv struct Start { waited_ms: u64, lock: i32 }
+
+/// Holds a command back until `may_start` lets it go. `None` when somebody stopped it first.
+priv fn wait_to_start(root: str, dir: str, mut me: RunFile, mut ticks: Ticks, tools: Tools, args: [str], here: str) -> Option<Start>
+    needs { Exec, machine.Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let clash = conflict(tools, args)
+    if clash is .Some(kind) && kind == BROWSER_TESTS && has_own_ports() { clash = .None }
+    // Whole suites often share databases in Docker, whose load nobody sees here.
+    let full_checks = read_settings(root).full_checks
+    // It needs one of these.
+    let locks: Vec<str> = []
+    if clash is .Some(kind) { locks.push("${path_hash("$kind ${checkout(here)}")}") }
+    else if tools.is_suite(args) { for i in 0..full_checks { locks.push("full-check.$i") } }
+    let clock = std.time.Timer.start()
+    let lock: i32 = -1
+    let locked_ms: u64 = 0
+    let next_word_ms: u64 = 0
+    loop {
+        if std.sys.Fs.exists("$dir/stop") ?? false { return .None }
+        let why = ""
+        // Checks that take this long hang, and the next one must not wait for that.
+        if clash is .None && clock.elapsed_ms() >= LONG_WAIT_MS { locks = [] }
+        if locks.len() > 0 && lock < 0 {
+            for name in locks { if lock < 0 { lock = try_lock("$root/locks/$name", false) } }
+            locked_ms = clock.elapsed_ms()
+            if lock < 0 {
+                why = if clash is .Some(kind) { "another $kind runs here" } else { "$full_checks full checks are running" }
+            }
+        }
+        if why == "" {
+            // One at a time, so that two commands do not both take the last free memory.
+            let turn = try_lock("$root/start.lock", false)
+            if turn < 0 && clock.elapsed_ms() < LONG_WAIT_MS {
+                std.time.sleep(std.time.millis(20))
+                continue
+            }
+            let (running, promised_mb) = started_lately(root, me.run.id)
+            let room = ticks.room()
+            room.used_mb += promised_mb
+            let go = may_start(room, me.need_mb, running, clock.elapsed_ms() - locked_ms)
+            if go {
+                me.run.state = "running"
+                me.run.note = ""
+                me.run.started_ms = wall_ms()
+                save("$dir/run.json", std.json.encode(me))
+            }
+            unlock(turn)
+            if go { return .Some(Start { waited_ms: clock.elapsed_ms(), lock }) }
+            why = "needs ${gb(me.need_mb)} GB, ${gb(room.spare_mb())} free"
+        }
+        me.run.note = why.clone()
+        if clock.elapsed_ms() >= next_word_ms {
+            next_word_ms = clock.elapsed_ms() + 60_000
+            std.sys.Stdio.eprintln("taarof: waiting, $why")
+        }
+        save("$dir/run.json", std.json.encode(me))
+        ticks.turn(root)
+        std.time.sleep(std.time.nanos(TICK_NS))
+    }
+}
+
+/// How many other runs are going, and the memory that those which just began will still take.
+priv fn started_lately(root: str, id: str) -> (u64, u64) needs { machine.Sys, std.sys.Clock, std.sys.Fs } {
+    let running: u64 = 0
+    let promised_mb: u64 = 0
+    for r in read_runs(root) {
+        if r.run.id == id || r.run.state == "waiting" { continue }
+        running += 1
+        if wall_ms() < r.run.started_ms + YOUNG_MS { promised_mb += r.need_mb - std.num.min(r.run.mb, r.need_mb) }
+    }
+    (running, promised_mb)
+}

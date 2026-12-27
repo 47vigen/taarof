@@ -1,0 +1,11 @@
+{
+  "name": "Xcode",
+  "programs": ["xcodebuild"],
+  "heavy": ["*"],
+  "light": ["-version", "-list", "-help", "-showsdks", "-showBuildSettings", "-showdestinations", "-showTestPlans", "-license", "-runFirstLaunch", "-downloadPlatform"],
+  "start": { "flags": [{ "flag": "-jobs" }], "unless": ["-jobs"], "worker_mb": 700 },
+  "examples": {
+    "heavy": ["xcodebuild -scheme App -destination platform=macOS test", "xcodebuild -scheme App", "xcodebuild archive -scheme App"],
+    "light": ["xcodebuild -version", "xcodebuild -list -json", "xcodebuild -showBuildSettings -scheme App"]
+  }
+}

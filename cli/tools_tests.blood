@@ -1,0 +1,84 @@
+namespace taarof
+
+/// The tools as they ship, without anybody's own.
+priv fn shipped() -> Tools {
+    provide { std.sys.MemFs, std.sys.Env.Test } { load_tools("/none") }
+}
+
+test "every tool file is right, and its own examples hold" {
+    let all = shipped()
+    assert all.list.len() == BUILTIN_TOOLS.len()
+    for t in all.list {
+        assert t.name != "" && !t.programs.is_empty() && !t.examples.heavy.is_empty() && !t.examples.light.is_empty()
+        for c in t.examples.heavy { if !all.is_heavy(c.split(" ")) { std.test.fail_msg("light: $c") } }
+        for c in t.examples.light { if all.is_heavy(c.split(" ")) { std.test.fail_msg("heavy: $c") } }
+        for c in t.examples.suite { if !all.is_suite(c.split(" ")) { std.test.fail_msg("a part: $c") } }
+        for c in t.examples.part { if all.is_suite(c.split(" ")) { std.test.fail_msg("a suite: $c") } }
+        for name in t.in_front { assert t.programs.contains(name) }
+    }
+}
+
+test "knows heavy commands from light and live ones" {
+    let all = shipped()
+    for c in [
+        "go test ./...", "go build ./cmd/api", "pnpm test", "pnpm run test:e2e", "bun run typecheck", "task build"
+        "pnpm --filter web test", "npx vitest run src/a.test.ts", "pnpm exec tsc --noEmit", "make lint"
+    ] { if !all.is_heavy(c.split(" ")) { std.test.fail_msg(c) } }
+    for c in [
+        "go version", "go env GOFLAGS", "go mod tidy", "pnpm install", "pnpm dev", "pnpm vitest --watch", "vitest dev"
+        "bun run start", "task --list", "pnpm test:watch", "go run ./cmd/test", "pnpm add vitest-mock"
+        "grep -v test", "cat build", "node", ""
+    ] { if all.is_heavy(c.split(" ")) { std.test.fail_msg(c) } }
+    assert all.is_heavy(as_command(["node", "/x/node_modules/.bin/tsc", "--noEmit"]))
+    assert !all.is_heavy(as_command(["node", "/x/node_modules/.bin/next", "dev"]))
+}
+
+test "browser tests and installs of one checkout wait for each other" {
+    let all = shipped()
+    for c in ["pnpm test:e2e", "npx playwright test", "task e2e", "pnpm exec vitest run e2e/login.test.ts", "bun run e2e"] {
+        assert conflict(all, c.split(" ")) == Option.Some(BROWSER_TESTS)
+    }
+    for c in ["bun install --frozen-lockfile", "pnpm i", "npm ci", "/opt/homebrew/bin/pnpm add x", "uv sync"] {
+        assert conflict(all, c.split(" ")) == Option.Some("install")
+    }
+    for c in ["go test ./...", "pnpm test", "task install", "bun run build", "go"] { assert conflict(all, c.split(" ")) is .None }
+}
+
+priv fn sized_in(all: Tools, room: Room, c: str) -> str { std.text.join(all.sized(c.split(" "), room, 0), " ") }
+
+test "a tool that must be told gets its number only when fewer fit" {
+    let all = shipped()
+    let roomy = Room { total_mb: 64000, used_mb: 8000, cpu_pct: 10, cores: 10 }
+    let small = Room { total_mb: 16000, used_mb: 11000, cpu_pct: 10, cores: 10 }
+    assert std.text.join(all.sized(["swift", "build"], roomy, 0), " ") == "swift build"
+    assert sized_in(all, small, "swift build -c release") == "swift build --jobs 4 -c release"
+    assert sized_in(all, small, "xcodebuild -scheme App test") == "xcodebuild -jobs 4 -scheme App test"
+    assert sized_in(all, small, "env CI=1 gradle build") == "env CI=1 gradle --max-workers 3 build"
+    for c in ["swift build -j4", "swift test --jobs 3", "swift package resolve", "go test ./...", "ls"] { assert sized_in(all, small, c) == c }
+    // Three others at work leave two of ten cores.
+    assert std.text.join(all.sized(["swift", "test"], roomy, 3), " ") == "swift test --jobs 2"
+}
+
+test "a task runner below hears it through its variable, unless the person chose" {
+    provide { std.sys.Env.Test } {
+        let all = shipped()
+        let small = Room { total_mb: 16000, used_mb: 11000, cpu_pct: 10, cores: 10 }
+        assert all.size_env(small, 0) == ["TURBO_CONCURRENCY=4"]
+        std.sys.Env.Test.set("TURBO_CONCURRENCY", "20%")
+        assert all.size_env(small, 0).is_empty()
+    }
+}
+
+test "a person's own file wins, and a broken one is named" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("TAAROF_HOME", "/s")
+        std.sys.Fs.make_dir_all("/s/settings/tools")?
+        std.sys.write_text("/s/settings/tools/mix.json", "{\"name\": \"Mix\", \"programs\": [\"mix\"], \"heavy\": [\"test\"]}")?
+        std.sys.write_text("/s/settings/tools/go.json", "{\"programs\": [\"go\"], \"heavy\": [\"generate\"]}")?
+        std.sys.write_text("/s/settings/tools/bad.json", "{")?
+        std.sys.write_text("/s/settings/tools/notes.txt", "{")?
+        let all = load_tools("/s")
+        assert all.is_heavy(["mix", "test"]) && all.is_heavy(["go", "generate"]) && !all.is_heavy(["go", "test"])
+        assert all.broken == ["/s/settings/tools/bad.json"]
+    }
+}

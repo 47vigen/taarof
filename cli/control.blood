@@ -1,0 +1,114 @@
+/// One run at a time controls all of them: whoever holds `controller.lock`. When it ends, the next takes over.
+namespace taarof
+
+const WORKER_MB_MIN: u64 = 30
+
+/// The runs whose process is still there. Leftovers of killed runs are removed on the way.
+pub fn read_runs(root: str) -> Vec<RunFile> needs { machine.Sys, std.sys.Fs } {
+    let runs: Vec<RunFile> = []
+    for entry in std.sys.Fs.list("$root/runs") ?? [] {
+        let dir = "$root/runs/${entry.name}"
+        let pid = run_pid(entry.name)
+        if pid == 0 || entry.kind != .Dir { continue }
+        if !machine.is_alive(pid) {
+            forget_run(dir)
+            continue
+        }
+        let text = std.sys.Fs.read_text("$dir/run.json") ?? ""
+        let .Ok(run) = (try std.json.decode<RunFile>(text)) else { continue }
+        runs.push(run)
+    }
+    runs.sort_by { a, b => a.run.started_ms.cmp(b.run.started_ms) }
+    runs
+}
+
+/// Measures the Mac, moves limits, and writes the state file.
+pub fn control(root: str, room: Room, look_outside: bool) needs { Exec, machine.Sys, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let runs = read_runs(root)
+    let shares: Vec<Share> = []
+    let owners: Vec<u64> = []
+    for i in 0..runs.len() {
+        let limit = read_number("$root/runs/${runs[i].run.id}/limit") ?? 1
+        runs[i].run.limit = if runs[i].run.elastic { limit } else { 0 }
+        if runs[i].run.elastic {
+            owners.push(i)
+            shares.push(Share { limit, live: runs[i].run.live, worker_mb: std.num.max(runs[i].worker_mb, WORKER_MB_MIN) })
+        }
+    }
+    let next = next_limits(room, shares)
+    let last = read_state(root)
+    let outside = if look_outside { outside_runs(root) } else { last.outside.clone() }
+    if look_outside { note_new(root, last, outside) }
+    for i in 0..owners.len() {
+        let at = owners[i]
+        runs[at].run.trend = last_trend(last, runs[at].run.id)
+        if next[i] != shares[i].limit {
+            runs[at].run.trend = if next[i] > shares[i].limit { 1 } else { -1 }
+            runs[at].run.limit = next[i]
+            save("$root/runs/${runs[at].run.id}/limit", "${next[i]}")
+        }
+    }
+    let shown: Vec<RunState> = []
+    for r in runs { shown.push(r.run.clone()) }
+    write_state(root, move shown, move outside)
+}
+
+/// Heavy commands nobody ran through this tool, topmost process of each.
+pub fn outside_runs(root: str) -> Vec<Outside> needs { machine.Sys, std.sys.Env, std.sys.Fs } {
+    let known: Vec<i32> = []
+    // The folder is there before the run has written anything about itself.
+    for entry in std.sys.Fs.list("$root/runs") ?? [] {
+        if run_pid(entry.name) > 0 { known.append_move(machine.tree(run_pid(entry.name))) }
+    }
+    let tools = load_tools(root)
+    let found: Vec<(i32, str)> = []
+    let scratch: Vec<u8> = Vec.filled(machine.ARGS_CAP, 0)
+    for pid in machine.all_pids() {
+        if known.contains(pid) { continue }
+        let words = as_command(machine.args_of(pid, mut scratch))
+        // `task test` around a run of ours is not outside work, the run already shows it.
+        if tools.is_heavy(words) && !wraps_ours(pid, known) {
+            found.push((pid, std.text.join(words, " ")))
+        }
+    }
+    let below: Vec<i32> = []
+    for f in found { for pid in machine.tree(f.0)[1..] { below.push(pid) } }
+    let out: Vec<Outside> = []
+    for f in found {
+        if below.contains(f.0) { continue }
+        let mb: u64 = 0
+        for pid in machine.tree(f.0) { if machine.usage(pid) is .Some(u) { mb += u.mb } }
+        out.push(Outside { pid: f.0.to_i64(), project: project_name(machine.folder_of(f.0)), command: f.1.clone(), mb })
+    }
+    out
+}
+
+/// Keeps a line for each command that got past this tool, so that `report` can tell how many do.
+priv fn note_new(root: str, last: State, now: [Outside]) needs { Exec, std.os.Libc, std.sys.Clock, std.sys.Fs } {
+    for o in now {
+        let known = false
+        for before in last.outside { if before.pid == o.pid { known = true } }
+        if known { continue }
+        let seen = Seen { at_ms: wall_ms(), project: o.project.clone(), command: o.command.clone() }
+        append_line(seen_path(root), std.json.encode(seen))
+    }
+}
+
+priv fn wraps_ours(pid: i32, known: Vec<i32>) -> bool needs { machine.Sys } {
+    for p in machine.tree(pid) { if known.contains(p) { return true } }
+    false
+}
+
+pub fn read_state(root: str) -> State needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$root/state.json") ?? ""
+    std.json.decode<State>(text) ?? State { at_ms: 0, runs: [], outside: [], today: Today {} }
+}
+
+pub fn write_state(root: str, move runs: Vec<RunState>, move outside: Vec<Outside>) needs { std.sys.Clock, std.sys.Fs } {
+    save("$root/state.json", std.json.encode(State { at_ms: wall_ms(), runs, outside, today: read_today(root) }))
+}
+
+priv fn last_trend(s: State, id: str) -> i64 {
+    for r in s.runs { if r.id == id { return r.trend } }
+    0
+}

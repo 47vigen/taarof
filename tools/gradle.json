@@ -1,0 +1,12 @@
+{
+  "name": "Gradle",
+  "programs": ["gradle", "gradlew"],
+  "links": ["gradle"],
+  "heavy": ["*"],
+  "light": ["--version", "-v", "--help", "--status", "--stop", "tasks", "help", "projects", "properties", "dependencies", "init", "wrapper", "bootRun", "run", "-t", "--continuous"],
+  "start": { "flags": [{ "flag": "--max-workers" }], "unless": ["--max-workers"], "worker_mb": 900 },
+  "examples": {
+    "heavy": ["gradle build", "gradlew :app:testDebugUnitTest", "gradlew assembleDebug"],
+    "light": ["gradle --version", "gradlew tasks", "gradlew bootRun", "gradle --stop"]
+  }
+}

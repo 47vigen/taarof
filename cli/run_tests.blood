@@ -1,0 +1,99 @@
+namespace taarof
+
+test "the Mac was crowded only when others took the cores or memory was tight" {
+    assert crowd(60, 26, 0) is .None
+    assert crowd(10, 80, 0) is .None
+    let .Some(cpu) = crowd(60, 40, 0) else { assert false; return }
+    assert cpu.contains("40% of the CPU") && !cpu.contains("memory")
+    let .Some(memory) = crowd(0, 0, 5) else { assert false; return }
+    assert memory.contains("tight for 5 s")
+}
+
+test "only a timeout or a killed process can be the Mac's fault" {
+    assert hit_a_limit("panic: test timed out after 2m0s", true)
+    assert hit_a_limit("Error: Test timed out in 5000ms.", true)
+    assert hit_a_limit("context deadline exceeded", true)
+    assert !hit_a_limit("Error: expected 3 rows, got 4", true)
+    assert !hit_a_limit("undefined: requestTimeout", false)
+    assert hit_a_limit("compile: signal: killed", false)
+}
+
+test "others' share leaves out what the command used itself" {
+    // 10 cores, 2 s, all busy: 10 of the 20 core seconds were ours.
+    assert others_pct(100, 10_000_000_000, 2000, 10) == 50
+    assert others_pct(30, 20_000_000_000, 2000, 10) == 0
+    assert others_pct(30, 0, 0, 10) == 30
+}
+
+test "a failed build or a test that never compiled is not blamed on the Mac" {
+    assert !ran_tests("go build ./...", 0) && !ran_tests("go test ./...", 0) && !ran_tests("pnpm typecheck", 0)
+    assert ran_tests("go test ./...", 2) && ran_tests("pnpm test:e2e", 0) && ran_tests("npx playwright test", 0)
+}
+
+test "memory reads in GB" {
+    assert gb(1536) == "1.5" && gb(0) == "0.0" && gb(819) == "0.8"
+}
+
+test "time without a core" {
+    assert starved_pct(1, 4) == 75
+    assert starved_pct(5, 4) == 0
+    assert starved_pct(0, 0) == 0
+}
+
+test "the gates join what the user already set" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("NODE_OPTIONS", "--max-old-space-size=4096")
+        std.sys.Env.Test.set("GOFLAGS", "-mod=mod")
+        std.sys.Env.Test.set("PATH", "/bin")
+        std.sys.Env.Test.set("PYTHONPATH", "src")
+        std.sys.Env.Test.set("TAAROF_WORKER", "7")
+        let env = gated_env(Gates { worker: .Some("/g/worker_gate.cjs"), python: .Some("/g/python"), rustc: .Some("/g/taarof-rustc") }, "/h/runs/1", "/b/taarof")
+        assert env.contains("NODE_OPTIONS=--max-old-space-size=4096 --require=/g/worker_gate.cjs")
+        assert env.contains("GOFLAGS=-mod=mod '-exec=/b/taarof gate'")
+        assert env.contains("BUN_OPTIONS=--preload=/g/worker_gate.cjs")
+        assert env.contains("PYTHONPATH=src:/g/python")
+        assert env.contains("RUSTC_WRAPPER=/g/taarof-rustc")
+        assert env.contains("PATH=/bin") && !env.contains("TAAROF_WORKER=7")
+        assert env.contains("TAAROF_RUN=/h/runs/1")
+    }
+}
+
+test "somebody's own compiler wrapper stays" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/u")
+        std.sys.Fs.make_dir_all("/w/app/.cargo")?
+        std.sys.Fs.make_dir_all("/w/app/src")?
+        assert !wraps_rustc("/w/app/src")
+        std.sys.write_text("/w/app/.cargo/config.toml", "[build]\nrustc-wrapper = \"sccache\"\n")?
+        assert wraps_rustc("/w/app/src") && !wraps_rustc("/w")
+        std.sys.Env.Test.set("RUSTC_WRAPPER", "/x/taarof-rustc")
+        assert !wraps_rustc("/w")
+        std.sys.Env.Test.set("RUSTC_WRAPPER", "sccache")
+        assert wraps_rustc("/w")
+    }
+}
+
+test "a command that already sets -exec keeps it" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("GOFLAGS", "-exec=qemu")
+        assert gated_env(Gates {}, "/d", "/b/taarof").contains("GOFLAGS=-exec=qemu")
+    }
+}
+
+test "names the project by its checkout" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/shop/api/.git")?
+        std.sys.Fs.make_dir_all("/w/shop/api/internal/x")?
+        assert project_name("/w/shop/api/internal/x") == "shop/api"
+        std.sys.Fs.make_dir_all("/plain/dir")?
+        assert project_name("/plain/dir") == "plain/dir"
+    }
+}
+
+test "only a Go test run gets the input log its cache needs, once" {
+    let run: Vec<str> = ["/w/b001/x.test", "-test.paniconexit0", "-test.v=true"]
+    let gated = go_test_args(run)
+    assert gated.len() == 4 && gated[3] == "-test.testlogfile=/w/b001/testlog.txt"
+    assert go_test_args(gated) == gated
+    assert go_test_args(["/w/b001/x.test", "-h"]).len() == 2
+}

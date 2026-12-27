@@ -1,0 +1,103 @@
+namespace taarof
+
+priv fn room(used_mb: u64, cpu_pct: u64) -> Room { Room { total_mb: 16384, used_mb, cpu_pct, cores: 12 } }
+
+priv fn full(limit: u64) -> Share { Share { limit, live: limit, worker_mb: 200 } }
+
+test "a lone run grows to every core when there is room" {
+    let s = full(2)
+    for _ in 0..4 { s = full(next_limits(room(6000, 20), [s])[0]) }
+    assert s.limit == 12
+}
+
+test "it keeps its limit when it has no use for more workers" {
+    let idle = Share { limit: 6, live: 3, worker_mb: 200 }
+    assert next_limits(room(6000, 20), [idle]) == [6]
+}
+
+test "tight memory cuts the widest run, then waits for the cut to land" {
+    let tight = room(15400, 60)
+    assert next_limits(tight, [full(9), full(3)]) == [6, 3]
+    let landing = Share { limit: 6, live: 9, worker_mb: 200 }
+    assert next_limits(tight, [landing, full(3)]) == [6, 3]
+    assert next_limits(tight, [full(1), full(1)]) == [1, 1]
+}
+
+test "with every core busy, a new run is given workers by the widest one" {
+    let a = full(11)
+    let b = full(1)
+    for _ in 0..10 {
+        let n = next_limits(room(6000, 100), [a, b])
+        a = full(n[0])
+        b = full(n[1])
+    }
+    assert a.limit == 6 && b.limit == 6
+}
+
+test "moving memory to disk cuts runs even while memory looks free, and holds growth for a while" {
+    let r = Room { calm_s: next_calm(10, 200), ..room(9000, 50) }
+    assert next_limits(r, [full(9)]) == [6]
+    for _ in 0..9 {
+        r.calm_s = next_calm(r.calm_s, 0)
+        assert next_limits(r, [full(6)]) == [6]
+    }
+    r.calm_s = next_calm(r.calm_s, 5)
+    assert next_limits(r, [full(6)])[0] > 6
+}
+
+test "between tight and roomy nothing moves" {
+    assert next_limits(room(14700, 20), [full(4)]) == [4]
+}
+
+test "a run starts wide alone, and with its part of the cores next to others" {
+    assert start_limit(room(6000, 0), 200, 0) == 12
+    assert start_limit(room(6000, 0), 200, 1) == 6
+    assert start_limit(room(14000, 0), 200, 0) == 2
+    assert start_limit(room(16384, 0), 200, 3) == 1
+}
+
+test "limits stay in 1..=cores, and one turn never adds more than there is room for" (seed: u64, mut t: std.Tape) {
+    let r = Room { total_mb: 16384, used_mb: t.pick(17000), cpu_pct: t.pick(101), cores: t.pick(15) + 1 }
+    let runs: Vec<Share> = []
+    for _ in 0..t.pick(6) {
+        runs.push(Share { limit: t.pick(r.cores) + 1, live: t.pick(20), worker_mb: t.pick(3000) })
+    }
+    let next = next_limits(r, runs)
+    assert next.len() == runs.len()
+    let added: u64 = 0
+    for i in 0..next.len() {
+        assert next[i] >= 1 && next[i] <= r.cores
+        if next[i] > runs[i].limit { added += (next[i] - runs[i].limit) * runs[i].worker_mb }
+    }
+    let before: u64 = 0
+    let after: u64 = 0
+    for i in 0..next.len() {
+        before += runs[i].limit
+        after += next[i]
+    }
+    if after > before { assert added <= r.spare_mb() }
+    if r.is_tight() { assert after <= before }
+}
+
+/// Runs that always want more, on a machine whose memory follows their workers.
+test "memory never stays tight while a run can still shrink, and nobody starves" (seed: u64, mut t: std.Tape) {
+    let base = 4000 + t.pick(8000)
+    let runs: Vec<Share> = []
+    for _ in 0..t.pick(4) + 1 {
+        runs.push(Share { limit: t.pick(12) + 1, live: 0, worker_mb: 50 + t.pick(900) })
+    }
+    let last = room(base, 100)
+    for _ in 0..80 {
+        let used = base
+        for s in mut runs {
+            s.live = s.limit
+            used += s.live * s.worker_mb
+        }
+        last = room(used, 60)
+        let next = next_limits(last, runs)
+        for i in 0..next.len() { runs[i].limit = next[i] }
+    }
+    let all_at_one = true
+    for s in runs { if s.limit > 1 { all_at_one = false } }
+    assert !last.is_tight() || all_at_one
+}

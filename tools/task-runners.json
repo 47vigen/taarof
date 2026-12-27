@@ -1,0 +1,14 @@
+{
+  "name": "Task, make and just",
+  "programs": ["task", "make", "just"],
+  "links": [],
+  "heavy": ["test", "tests", "build", "vet", "typecheck", "tsc", "vitest", "playwright", "e2e", "lint", "gate", "check"],
+  "light": ["dev", "watch", "start", "serve", "preview", "ui", "--watch", "-w", "--list", "-l", "-n"],
+  "suite": { "words": ["check", "test"] },
+  "examples": {
+    "heavy": ["task check", "task shop:test", "make build", "just e2e", "task lint"],
+    "light": ["task dev", "task --list", "make clean", "just fmt"],
+    "suite": ["task check", "task check WITH_WEB=false", "make test", "just test", "task shop:check", "env CI=1 task test"],
+    "part": ["task lint", "task test:unit", "make build", "just checkout main"]
+  }
+}

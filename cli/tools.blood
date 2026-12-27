@@ -1,0 +1,177 @@
+/// What is known about the programs people run: which of their commands are heavy, and how to size them.
+/// One file for each tool, in `tools/`, or a person's own in `~/.config/taarof/tools/`.
+namespace taarof
+
+@derive(std.Json)
+pub struct Tool {
+    pub name: str = ""
+    /// The programs this is about, by the name of their file.
+    pub programs: Vec<str> = []
+    /// The names to catch when they are typed. All programs, unless the file says otherwise.
+    pub links: Option<Vec<str>> = .None
+    /// Programs that a Python environment puts before any link once it is active.
+    pub in_front: Vec<str> = []
+    /// Words that make a command heavy. `*` is every command.
+    pub heavy: Vec<str> = []
+    /// Words that make it a server, a watcher or a quick question. They win over `heavy`.
+    pub light: Vec<str> = []
+    /// First words after which come names of packages, not of scripts.
+    pub packages: Vec<str> = []
+    /// First words that change what is installed, which two commands of one checkout must not do at once.
+    pub installs: Vec<str> = []
+    pub suite: Suite = Suite {}
+    pub start: StartSize = StartSize {}
+    pub examples: Examples = Examples {}
+}
+
+/// A command that runs every test of a project: one of `words`, all of `with`, nothing that begins with one of `without`.
+@derive(std.Json)
+pub struct Suite { pub words: Vec<str> = [], pub with: Vec<str> = [], pub without: Vec<str> = [] }
+
+/// How to tell a tool its number of workers when it cannot change while it runs.
+@derive(std.Json)
+pub struct StartSize {
+    pub flags: Vec<SizeFlag> = []
+    /// Set for every run, because a task runner may start the tool.
+    pub env: Vec<SizeEnv> = []
+    /// The person chose a number already.
+    pub unless: Vec<str> = []
+    pub worker_mb: u64 = 500
+}
+
+/// `flag` and the number go after the word `after`, or right after the program.
+@derive(std.Json)
+pub struct SizeFlag { pub after: str = "", pub flag: str = "" }
+
+/// `most` is what the tool does when nobody tells it anything.
+@derive(std.Json)
+pub struct SizeEnv { pub name: str = "", pub most: u64 = 0 }
+
+/// Commands that show what the file means. They are its test.
+@derive(std.Json)
+pub struct Examples { pub heavy: Vec<str> = [], pub light: Vec<str> = [], pub suite: Vec<str> = [], pub part: Vec<str> = [] }
+
+pub struct Tools { pub list: Vec<Tool>, pub broken: Vec<str> }
+
+/// How many words after the program say what it does.
+const WORDS_SEEN: u64 = 3
+
+/// The person's own come first, so that they win.
+pub fn load_tools(root: str) -> Tools needs { std.sys.Env, std.sys.Fs } {
+    let all = Tools { list: [], broken: [] }
+    let dir = "${settings_dir(root)}/tools"
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if !entry.name.ends_with(".json") { continue }
+        let read = try std.json.decode<Tool>(std.sys.Fs.read_text("$dir/${entry.name}") ?? "")
+        match move read {
+            .Ok(t) => all.list.push(move t)
+            .Err(_) => all.broken.push("$dir/${entry.name}")
+        }
+    }
+    for text in BUILTIN_TOOLS { if (try std.json.decode<Tool>(text)) is .Ok(t) { all.list.push(t.clone()) } }
+    all
+}
+
+/// `env A=1 task check` is a command of `task`.
+priv fn without_env(args: [str]) -> Vec<str> {
+    let words: Vec<str> = []
+    for a in args {
+        if words.is_empty() && (a == "env" || (a.contains("=") && !a.starts_with("-"))) { continue }
+        words.push(a.clone())
+    }
+    words
+}
+
+pub fn Tools.of(all: Tools, args: [str]) -> Option<Tool> {
+    let words = without_env(args)
+    if words.is_empty() { return .None }
+    let program = std.path.file_name(words[0]) ?? ""
+    for t in all.list { if t.programs.contains(program) { return .Some(t.clone()) } }
+    .None
+}
+
+/// `test:e2e` and `e2e-web` hold the word `e2e`; `assemble*` stands for every word that begins so.
+pub fn has_word(arg: str, words: [str]) -> bool {
+    for w in words { if arg == w { return true } }
+    for part in arg.replace("-", ":").replace("_", ":").split(":") {
+        for w in words {
+            if part == w || (w.len() > 1 && w.ends_with("*") && part.starts_with(w[..w.len() - 1])) { return true }
+        }
+    }
+    false
+}
+
+pub fn Tools.is_heavy(all: Tools, args: [str]) -> bool {
+    let .Some(t) = all.of(args) else { return false }
+    let heavy = t.heavy.contains("*")
+    let seen: u64 = 0
+    for a in without_env(args)[1..] {
+        if a.starts_with("-") {
+            if t.light.contains(a) { return false }
+            if t.heavy.contains(a) { heavy = true }
+            continue
+        }
+        if a.contains("/") || seen == WORDS_SEEN { continue }
+        seen += 1
+        if has_word(a, t.light) || (seen == 1 && has_word(a, t.packages)) { return false }
+        if has_word(a, t.heavy) { heavy = true }
+    }
+    heavy
+}
+
+/// Every test of a project, not a chosen part: `task check`, `task shop:test`, `go test ./...`.
+pub fn Tools.is_suite(all: Tools, args: [str]) -> bool {
+    let .Some(t) = all.of(args) else { return false }
+    let rest: Vec<str> = without_env(args)[1..].to_vec()
+    for a in rest { for w in t.suite.without { if a.starts_with(w) { return false } } }
+    for w in t.suite.with { if !rest.contains(w) { return false } }
+    for a in rest { for w in t.suite.words { if a == w || a.ends_with(":$w") { return true } } }
+    false
+}
+
+pub fn Tools.installs(all: Tools, args: [str]) -> bool {
+    let .Some(t) = all.of(args) else { return false }
+    args.len() > 1 && t.installs.contains(args[1])
+}
+
+/// How many workers fit right now, when a tool must be told before it starts.
+priv fn workers_now(room: Room, worker_mb: u64, others: u64, most: u64) -> Option<u64> {
+    let n = std.num.max(start_limit(room, worker_mb, others), 2)
+    if n < most { .Some(n) } else { .None }
+}
+
+/// The command with its number of workers, when fewer fit than it would take.
+pub fn Tools.sized(all: Tools, args: [str], room: Room, others: u64) -> Vec<str> {
+    let same: Vec<str> = args.to_vec()
+    let .Some(t) = all.of(args) else { return same }
+    for a in args { for u in t.start.unless { if a.starts_with(u) { return same } } }
+    let .Some(n) = workers_now(room, t.start.worker_mb, others, room.cores) else { return same }
+    let program = args.len() - without_env(args).len()
+    for f in t.start.flags {
+        let out: Vec<str> = []
+        let done = false
+        for i in 0..args.len() {
+            out.push(args[i].clone())
+            let here = if f.after == "" { i == program } else { i > program && args[i] == f.after }
+            if here && !done {
+                out.push(f.flag.clone())
+                out.push("$n")
+                done = true
+            }
+        }
+        if done { return out }
+    }
+    same
+}
+
+/// Variables that size tools started somewhere below, unless the person set them.
+pub fn Tools.size_env(all: Tools, room: Room, others: u64) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for t in all.list {
+        for e in t.start.env {
+            if std.sys.Env.var(e.name) is .Some(_) { continue }
+            if workers_now(room, t.start.worker_mb, others, e.most) is .Some(n) { out.push("${e.name}=$n") }
+        }
+    }
+    out
+}

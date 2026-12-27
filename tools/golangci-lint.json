@@ -1,0 +1,7 @@
+{
+  "name": "golangci-lint",
+  "programs": ["golangci-lint"],
+  "heavy": ["*"],
+  "light": ["--version", "version", "help", "config", "cache"],
+  "examples": { "heavy": ["golangci-lint run ./..."], "light": ["golangci-lint --version", "golangci-lint config verify"] }
+}

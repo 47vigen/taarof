@@ -1,0 +1,43 @@
+namespace taarof
+
+test "only a number names a run" {
+    assert run_pid("51234") == 51234
+    for name in ["", "0", "12a", "-5", "..", "Documents", "99999999999999999999", "4294967297"] { assert run_pid(name) == 0 }
+}
+
+test "a run's folder goes, and what others put there stays" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s/runs/7/deep")?
+        for n in ["limit", "run.json", "slot.0", "slot.12", "notes.txt", "deep/limit"] { std.sys.write_text("/s/runs/7/$n", "x")? }
+        forget_run("/s/runs/7")
+        assert std.sys.Fs.exists("/s/runs/7/notes.txt")? && std.sys.Fs.exists("/s/runs/7/deep/limit")?
+        assert !std.sys.Fs.exists("/s/runs/7/limit")? && !std.sys.Fs.exists("/s/runs/7/slot.12")?
+        std.sys.Fs.make_dir_all("/s/runs/8")?
+        std.sys.write_text("/s/runs/8/run.json", "{}")?
+        forget_run("/s/runs/8")
+        assert !std.sys.Fs.exists("/s/runs/8")?
+    }
+}
+
+test "a gate counts only when it holds our text" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("TAAROF_HOME", "/s")
+        std.sys.Fs.make_dir_all("/s/gates")?
+        std.sys.write_text("/s/gates/worker_gate.cjs", "somebody else's")?
+        std.sys.write_text("/s/taarof", "")?
+        let gates = ready_gates("/s", "/s/taarof", "/s")
+        assert gates.rustc == .Some("/s/gates/taarof-rustc")
+        assert gates.worker == .Some("/s/gates/worker_gate.cjs") && gates.python == .Some("/s/gates/python")
+        assert std.sys.Fs.read_text("/s/gates/worker_gate.cjs")? == WORKER_GATE
+        assert std.sys.Fs.read_text("/s/gates/python/taarof_pytest-1.dist-info/entry_points.txt")? == PYTEST_NOTE
+    }
+}
+
+test "a Go test for another system keeps Go's own runner" {
+    provide { std.sys.Env.Test } {
+        assert other_runner() is .None
+        std.sys.Env.Test.set("GOOS", "js")
+        std.sys.Env.Test.set("GOARCH", "wasm")
+        assert other_runner() == .Some("go_js_wasm_exec")
+    }
+}

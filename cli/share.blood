@@ -1,0 +1,76 @@
+/// Who gets how many workers. Pure: numbers in, limits out.
+namespace taarof
+
+/// A new worker must leave at least this share free. The gap to `machine.TIGHT_PCT` stops limits from swinging.
+const ROOMY_PCT: u64 = 12
+/// Above this the cores are taken: a run can only gain a worker another run gives up.
+const BUSY_CPU_PCT: u64 = 90
+
+/// The Mac is short of memory when it moves this much to disk in a second. It does that before free
+/// memory runs out, so free memory alone never shows it.
+const SWAPPING_MB: u64 = 48
+/// After that, nobody gets more for this many seconds: the room that swapping makes is not real.
+const CALM_S: u64 = 10
+
+/// `calm_s` is how long ago the Mac last moved memory to disk; 0 is now.
+@derive(Copy, Show)
+pub struct Room { pub total_mb: u64, pub used_mb: u64, pub cpu_pct: u64, pub cores: u64, pub calm_s: u64 = CALM_S }
+
+/// The next `calm_s`, from how much swap grew in the last second.
+pub fn next_calm(calm_s: u64, grew_mb: u64) -> u64 {
+    if grew_mb >= SWAPPING_MB { 0 } else { std.num.min(calm_s + 1, CALM_S) }
+}
+
+/// One run with workers. `live` hold a slot now; `worker_mb` is what one more is likely to cost.
+@derive(Copy, Eq, Show)
+pub struct Share { pub limit: u64, pub live: u64, pub worker_mb: u64 }
+
+pub fn Room.free_mb(r: Room) -> u64 { r.total_mb - std.num.min(r.used_mb, r.total_mb) }
+
+pub fn Room.is_tight(r: Room) -> bool { r.calm_s == 0 || machine.is_short(r.total_mb, r.used_mb) }
+
+/// How many MB can still be handed out while the Mac stays comfortable.
+pub fn Room.spare_mb(r: Room) -> u64 {
+    if r.calm_s < CALM_S { return 0 }
+    let keep = r.total_mb * ROOMY_PCT / 100
+    let free = r.free_mb()
+    if free > keep { free - keep } else { 0 }
+}
+
+/// The limit a run starts with. Wide when it is alone, because the cores are shared by the system
+/// anyway; its part of the cores when `others` already have workers.
+pub fn start_limit(r: Room, worker_mb: u64, others: u64) -> u64 {
+    let by_memory = r.spare_mb() / std.num.max(worker_mb, 1)
+    std.num.clamp(by_memory, 1, std.num.max(r.cores / (others + 1), 1))
+}
+
+/// The next limit of every run. One change a turn, so its effect is measured before the next one.
+pub fn next_limits(r: Room, runs: [Share]) -> Vec<u64> {
+    let next: Vec<u64> = []
+    let widest: Option<u64> = .None
+    let hungry: Option<u64> = .None
+    let settling = false
+    for i in 0..runs.len() {
+        let s = runs[i]
+        next.push(s.limit)
+        if s.live > s.limit { settling = true }
+        if s.limit > 1 && !(widest is .Some(w) && runs[w].limit >= s.limit) { widest = .Some(i) }
+        let wants = s.live >= s.limit && s.limit < r.cores
+        if wants && !(hungry is .Some(h) && runs[h].limit <= s.limit) { hungry = .Some(i) }
+    }
+    if r.is_tight() {
+        // Workers leave when their test file ends. Until the last cut has landed, another says nothing new.
+        if !settling && widest is .Some(w) { next[w] = runs[w].limit - std.num.max(runs[w].limit / 3, 1) }
+        return next
+    }
+    let .Some(h) = hungry else { return next }
+    let fits = r.spare_mb() / std.num.max(runs[h].worker_mb, 1)
+    if fits > 0 && r.cpu_pct < BUSY_CPU_PCT {
+        next[h] = std.num.min(runs[h].limit + std.num.min(fits, runs[h].limit), r.cores)
+    } else if widest is .Some(w) && runs[w].limit >= runs[h].limit + 2
+        && runs[h].worker_mb <= runs[w].worker_mb + r.spare_mb() {
+        next[w] = runs[w].limit - 1
+        next[h] = runs[h].limit + 1
+    }
+    next
+}

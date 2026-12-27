@@ -1,0 +1,46 @@
+/// When a command may start: after others that would break it, and once there is room.
+namespace taarof
+
+/// A command that would fit if others shrank does not wait longer than this for them to do it.
+const SHORT_WAIT_MS: u64 = 60_000
+/// Nothing waits longer than this for memory, whatever the Mac looks like.
+const LONG_WAIT_MS: u64 = 600_000
+const UNKNOWN_PEAK_MB: u64 = 500
+
+const BROWSER_TESTS: str = "browser test"
+/// Any command may run them, so they are looked for in all its words.
+const BROWSER_WORDS: [str; 2] = ["playwright", "e2e"]
+
+/// What a command took the last times: its highest memory, and the workers it had.
+@derive(Copy)
+pub struct Peak { pub mb: u64 = UNKNOWN_PEAK_MB, pub live: u64 = 0 }
+
+pub fn read_peak(path: str) -> Peak needs { std.sys.Fs } {
+    let words = (std.sys.Fs.read_text(path) ?? "").split(" ")
+    let mb = (try std.num.parse_u64(words[0])).ok() ?? UNKNOWN_PEAK_MB
+    let live = if words.len() > 1 { (try std.num.parse_u64(words[1])).ok() ?? 0 } else { 0 }
+    Peak { mb, live }
+}
+
+/// The memory a command needs to begin. One with workers can begin with two of them and grow later.
+pub fn Peak.need_mb(p: Peak) -> u64 { if p.live > 2 { p.mb * 2 / p.live } else { p.mb } }
+
+/// `running` are the other runs, the only ones that can still give memory back.
+pub fn may_start(room: Room, need_mb: u64, running: u64, waited_ms: u64) -> bool {
+    running == 0 || room.spare_mb() >= need_mb || waited_ms >= LONG_WAIT_MS
+        || (waited_ms >= SHORT_WAIT_MS && !room.is_tight())
+}
+
+/// What two commands of one checkout must not do at the same time: browser tests share ports and data,
+/// installs share `node_modules`.
+pub fn conflict(tools: Tools, args: [str]) -> Option<str> {
+    let tidy = std.text.join(args.to_vec(), " ").replace("/", " ").replace(".", " ")
+    for word in tidy.split_whitespace() { if has_word(word, BROWSER_WORDS) { return .Some(BROWSER_TESTS) } }
+    if tools.installs(args) { .Some("install") } else { .None }
+}
+
+/// A suite that was given ports of its own shares nothing.
+pub fn has_own_ports() -> bool needs { std.sys.Env } {
+    for (name, value) in std.sys.Env.vars() { if name.ends_with("E2E_PORT_BASE") && value != "" { return true } }
+    false
+}

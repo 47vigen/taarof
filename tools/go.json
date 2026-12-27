@@ -1,0 +1,12 @@
+{
+  "name": "Go",
+  "programs": ["go"],
+  "heavy": ["test", "build", "vet"],
+  "suite": { "words": ["test"], "with": ["./..."], "without": ["-run", "-short"] },
+  "examples": {
+    "heavy": ["go test ./internal/x", "go build -o /tmp/a ./cmd/a", "go vet ./..."],
+    "light": ["go version", "go mod tidy", "go env GOROOT", "go run ./cmd/seed"],
+    "suite": ["go test ./...", "go test -race -count=1 ./..."],
+    "part": ["go test -run TestA ./...", "go test -short ./...", "go test ./internal/x"]
+  }
+}

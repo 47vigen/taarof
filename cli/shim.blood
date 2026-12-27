@@ -1,0 +1,31 @@
+/// Catches heavy commands without anyone remembering to: `heavy` answers to `go`, `pnpm` and the like
+/// when it is linked under those names early in PATH.
+namespace taarof
+
+/// The program `name` that PATH holds besides this tool. Another copy of it counts as this tool: two copies
+/// would hand the command to each other for ever.
+pub fn real_program(name: str, path: str, me: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in path.split(":") {
+        let at = "$dir/$name"
+        if dir == "" || !(std.sys.Fs.exists(at) ?? false) { continue }
+        let real = std.sys.Fs.resolve(at) ?? at.clone()
+        if real != me && !is_me(std.path.file_name(real) ?? "") { return .Some(at) }
+    }
+    .None
+}
+
+/// How a running process reads as a command: `node /x/node_modules/vitest/vitest.mjs run` is `vitest run`.
+pub fn as_command(words: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words {
+        if out.len() == 0 && w.starts_with("-") { continue }
+        // vitest renames itself, which hides its arguments.
+        if w.starts_with("node (vitest") { return ["vitest"] }
+        let name = if out.len() == 0 || w.starts_with("/") { std.path.file_name(w) ?? "" } else { w.clone() }
+        let plain = name.replace(".mjs", "").replace(".cjs", "").replace(".js", "")
+        // An interpreter says nothing about the work; the script it runs does.
+        if out.len() == 0 && (plain == "node" || plain == "sh" || plain == "bash" || plain == "zsh") { continue }
+        out.push(plain)
+    }
+    out
+}

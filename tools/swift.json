@@ -1,0 +1,12 @@
+{
+  "name": "Swift packages",
+  "programs": ["swift"],
+  "heavy": ["build", "test"],
+  "light": ["--version", "--help", "package"],
+  "start": {
+    "flags": [{ "after": "build", "flag": "--jobs" }, { "after": "test", "flag": "--jobs" }],
+    "unless": ["--jobs", "-j"],
+    "worker_mb": 700
+  },
+  "examples": { "heavy": ["swift build -c release", "swift test --parallel"], "light": ["swift --version", "swift package resolve", "swift script.swift"] }
+}

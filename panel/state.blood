@@ -1,0 +1,258 @@
+/// What the panel knows and the words it uses for it. Pure, apart from reading the state file.
+namespace panel
+
+/// `docs/state.md`: an older file means nothing is running.
+const STALE_MS: u64 = 5000
+/// Longer text never fits the panel, and a command line can be many kilobytes.
+const TEXT_MAX: u64 = 160
+const MB_MAX: u64 = 1_000_000_000
+const ID_MAX: u64 = 20
+const ARMED_NS: u64 = 3_000_000_000
+const DOUBLE_CLICK_NS: u64 = 300_000_000
+
+@derive(std.Json, Eq)
+pub struct Run {
+    pub id: str = ""
+    pub project: str = ""
+    pub command: str = ""
+    pub state: str = ""
+    pub elastic: bool = false
+    pub live: u64 = 0
+    pub limit: u64 = 0
+    pub trend: i64 = 0
+    pub mb: u64 = 0
+    pub note: str = ""
+}
+
+@derive(std.Json, Copy, Eq)
+pub struct Outside { pub mb: u64 = 0 }
+
+@derive(std.Json, Copy, Eq)
+pub struct Today { pub runs: u64 = 0, pub crowded_failures: u64 = 0, pub stopped: u64 = 0 }
+
+@derive(std.Json, Eq)
+pub struct State {
+    pub at_ms: u64 = 0
+    pub runs: Vec<Run> = []
+    pub outside: Vec<Outside> = []
+    pub today: Today = Today {}
+}
+
+/// The Mac as a whole. An older `taarof watch` says nothing about storage.
+@derive(std.Json, Copy, Eq)
+pub struct Mac {
+    pub total_mb: u64 = 0
+    pub used_mb: u64 = 0
+    pub cpu_pct: u64 = 0
+    pub cores: u64 = 1
+    pub disk_mb: u64 = 0
+    pub disk_free_mb: u64 = 0
+}
+
+/// What `taarof watch` prints every second.
+@derive(std.Json, Eq)
+pub struct Beat { pub mac: Mac, pub state: State }
+
+@derive(Copy, Eq)
+pub enum Reach { Connecting, Live, Lost }
+
+/// Another Mac.
+pub struct Other { pub host: str, pub reach: Reach = .Connecting, pub mac: Mac = Mac {}, pub state: State = State {} }
+
+/// One run on one Mac. `host` is empty for this one.
+@derive(Eq)
+pub struct Target { pub host: str = "", pub id: str }
+
+/// The run whose button was clicked once, and until when a second click ends it.
+pub struct Arm { pub who: Target, pub until_ns: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Level { Idle, Running, Tight }
+
+/// The part of `~/.config/taarof/config.json` that is for the panel.
+@derive(std.Json)
+priv struct Settings { macs: Vec<str> = [] }
+
+pub fn state_path() -> str needs { machine.Sys, std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("TAAROF_HOME") ?? "/tmp/taarof-${machine.user_id()}"
+    "$home/state.json"
+}
+
+pub fn settings_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("TAAROF_HOME") is .Some(home) { return "$home/settings/config.json" }
+    "${std.sys.Env.var("HOME") ?? ""}/.config/taarof/config.json"
+}
+
+/// The names of the other Macs, or none when the settings cannot be read.
+pub fn parse_macs(text: str) -> Vec<str> {
+    let macs: Vec<str> = []
+    for name in (std.json.decode<Settings>(text) ?? Settings {}).macs {
+        let mac = name.trim()
+        // ssh reads a word that starts with a dash as an option.
+        if mac != "" && !mac.starts_with("-") && !macs.contains(mac) { macs.push(mac) }
+    }
+    macs
+}
+
+pub fn read_state(path: str) -> State needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let time = (std.time.local(now) ?? std.time.utc(now)).time
+    let since_midnight = (time.hour.to_u64() * 60 + time.minute.to_u64()) * 60_000
+    parse_state(std.sys.Fs.read_text(path) ?? "", (now.ns / 1_000_000).to_u64(), since_midnight)
+}
+
+/// Running runs first. Anything unreadable or stale is an idle Mac; today's numbers outlive the runs until midnight.
+pub fn parse_state(text: str, now_ms: u64, since_midnight_ms: u64) -> State {
+    let s = std.json.decode<State>(text) ?? State {}
+    let age = if now_ms > s.at_ms { now_ms - s.at_ms } else { 0 }
+    if age > STALE_MS {
+        s.runs.clear()
+        s.outside.clear()
+    }
+    if age > since_midnight_ms + 60_000 { s.today = Today {} }
+    tidy(mut s)
+    s
+}
+
+/// One line of `taarof watch`, or nothing when it is something else. Its times are of another clock, so they say nothing here.
+pub fn parse_watch(line: str) -> Option<Beat> {
+    let .Ok(b) = (try std.json.decode<Beat>(line)) else { return .None }
+    tidy(mut b.state)
+    b.mac.total_mb = std.num.min(b.mac.total_mb, MB_MAX)
+    b.mac.used_mb = std.num.min(b.mac.used_mb, MB_MAX)
+    b.mac.disk_mb = std.num.min(b.mac.disk_mb, MB_MAX)
+    b.mac.disk_free_mb = std.num.min(b.mac.disk_free_mb, MB_MAX)
+    b.mac.cpu_pct = std.num.min(b.mac.cpu_pct, 100)
+    .Some(b)
+}
+
+priv fn tidy(mut s: State) {
+    let seen: Set<str> = Set.new()
+    for i in 0..s.runs.len() {
+        s.runs[i].project = one_line(s.runs[i].project)
+        s.runs[i].command = one_line(s.runs[i].command)
+        s.runs[i].note = one_line(s.runs[i].note)
+        s.runs[i].mb = std.num.min(s.runs[i].mb, MB_MAX)
+        // The id is the key of the row: two rows with one key would share one bar.
+        if s.runs[i].id.is_empty() || !seen.insert(s.runs[i].id.clone()) { s.runs[i].id = "${s.runs[i].id}#$i" }
+    }
+    s.runs.sort_by_key { r => r.is_waiting() }
+}
+
+priv fn one_line(s: str) -> str {
+    let start: view str = s[..s.floor_char_boundary(TEXT_MAX)]
+    std.text.join(start.split_whitespace(), " ")
+}
+
+/// Why it waits, in a few words. The free memory after the comma stands in the ring already.
+pub fn Run.why(r: Run) -> str { if r.note.starts_with("needs ") { r.note.split(",")[0].clone() } else { r.note.clone() } }
+
+pub fn Run.is_waiting(r: Run) -> bool { r.state == "waiting" }
+
+/// The id goes into a command line, on another Mac through its shell.
+pub fn Run.can_stop(r: Run) -> bool {
+    if r.id.is_empty() || r.id.len() > ID_MAX { return false }
+    for b in std.bytes.of_str(r.id) { if b < '0' || b > '9' { return false } }
+    true
+}
+
+pub fn State.has(s: State, id: str) -> bool {
+    for r in s.runs { if r.id == id { return true } }
+    false
+}
+
+pub fn State.waiting(s: State) -> u64 {
+    let n: u64 = 0
+    for r in s.runs { if r.is_waiting() { n += 1 } }
+    n
+}
+
+pub fn Mac.is_tight(m: Mac) -> bool { machine.is_short(m.total_mb, m.used_mb) }
+
+pub fn Mac.free_mb(m: Mac) -> u64 { m.total_mb - std.num.min(m.used_mb, m.total_mb) }
+
+pub fn Mac.has_storage(m: Mac) -> bool { m.disk_mb > 0 }
+
+pub fn Mac.storage(m: Mac) -> machine.Storage { machine.Storage { total_mb: m.disk_mb, free_mb: m.disk_free_mb } }
+
+pub fn level(s: State, m: Mac) -> Level {
+    if m.is_tight() { .Tight } else if s.runs.is_empty() { .Idle } else { .Running }
+}
+
+pub fn headline(s: State) -> str {
+    let waiting = s.waiting()
+    let running = s.runs.len() - waiting
+    if running > 0 && waiting > 0 { "$running running, $waiting waiting" }
+    else if running > 0 { "$running running" }
+    else if waiting > 0 { "$waiting waiting" }
+    else { "Nothing running" }
+}
+
+/// Gigabytes with one decimal, and without it when it is zero: `1.9`, `18`.
+pub fn gb(mb: u64) -> str {
+    decimal((std.num.min(mb, MB_MAX) * 10 + 512) / 1024)
+}
+
+priv fn decimal(tenths: u64) -> str {
+    if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+}
+
+/// The big number in the ring. It keeps its decimal, so that it does not change its width all the time.
+pub fn free_memory(m: Mac) -> str {
+    let tenths = (m.free_mb() * 10 + 512) / 1024
+    if tenths >= 1000 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+}
+
+/// Storage as Finder counts it, 1000 MB to the GB: `4.2 GB`, `20 GB`, `1.3 TB`.
+pub fn disk(mb: u64) -> str {
+    let mega = std.num.min(mb, MB_MAX) * 1_048_576 / 1_000_000
+    if mega >= 999_500 { "${decimal((mega + 50_000) / 100_000)} TB" }
+    else if mega >= 9950 { "${(mega + 500) / 1000} GB" }
+    else { "${decimal((mega + 50) / 100)} GB" }
+}
+
+pub fn workers(r: Run) -> str {
+    let arrow = if r.trend > 0 { " ↑" } else if r.trend < 0 { " ↓" } else { "" }
+    if r.live == 1 { "1 worker$arrow" } else { "${r.live} workers$arrow" }
+}
+
+pub fn today_line(t: Today) -> str {
+    let runs = if t.runs == 1 { "1 run today" } else { "${t.runs} runs today" }
+    // Both do not fit beside Quit.
+    if t.crowded_failures > 0 { "$runs, ${t.crowded_failures} timed out while the Mac was crowded" }
+    else if t.stopped > 0 { "$runs, ${t.stopped} stopped" }
+    else { runs }
+}
+
+pub fn outside_line(n: u64) -> str {
+    if n == 0 { "" } else if n == 1 { "1 command running outside taarof" } else { "$n commands running outside taarof" }
+}
+
+/// The bottom left corner of a panel of `w` by `h` centered under `item` and kept on `screen`, in
+/// AppKit's coordinates. macOS gives a new menu bar item a frame far off the screen for a moment.
+pub fn place(item: objc.CgRect, screen: objc.CgRect, w: f64, h: f64) -> objc.CgPoint {
+    let margin: f64 = 8.0
+    let top = screen.origin.y + screen.size.height
+    let bar = if item.origin.y > top - 60.0 && item.origin.y < top { item.origin.y } else { top }
+    let left = screen.origin.x + margin
+    let right = screen.origin.x + screen.size.width - margin - w
+    let x = item.origin.x + item.size.width / 2.0 - w / 2.0
+    objc.CgPoint.new(if x > right { right } else if x < left { left } else { x }, bar - 6.0 - h)
+}
+
+/// Whether `p` is in `r`, edges included: a pointer pushed against the top of the screen is on the edge.
+pub fn holds(r: objc.CgRect, p: objc.CgPoint) -> bool {
+    p.x >= r.origin.x && p.x <= r.origin.x + r.size.width && p.y >= r.origin.y && p.y <= r.origin.y + r.size.height
+}
+
+/// A weight: hollow when idle, solid when something runs, solid with a mark when memory is tight.
+pub fn icon_svg(l: Level) -> str {
+    let body = "M5.5 7.75 H12.5 A0.9 0.9 0 0 1 13.38 8.45 L14.75 14.15 A0.9 0.9 0 0 1 13.87 15.25 H4.13 A0.9 0.9 0 0 1 3.25 14.15 L4.62 8.45 A0.9 0.9 0 0 1 5.5 7.75 Z"
+    let mark = " M8 8.5 H10 V12 H8 Z M8 13 H10 V14.6 H8 Z"
+    let paint = match l {
+        .Idle => "<path d=\"$body\" fill=\"none\" stroke=\"#000\" stroke-width=\"1.5\"/>"
+        .Running => "<path d=\"$body\" stroke=\"#000\" stroke-width=\"1.5\"/>"
+        .Tight => "<path d=\"$body$mark\" fill-rule=\"evenodd\"/><path d=\"$body\" fill=\"none\" stroke=\"#000\" stroke-width=\"1.5\"/>"
+    }
+    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"18\" height=\"18\" viewBox=\"0 0 18 18\"><circle cx=\"9\" cy=\"4.5\" r=\"2\" fill=\"none\" stroke=\"#000\" stroke-width=\"1.5\"/>$paint</svg>"
+}

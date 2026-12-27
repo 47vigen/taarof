@@ -1,0 +1,32 @@
+namespace panel
+
+test "the desktop cards are read back as they were written" {
+    let spots: Vec<Spot> = [Spot { mac: "", on: true, at: .Some(Place { x: -120, y: 40 }) }, Spot { mac: "studio" }]
+    assert parse_cards(cards_text(spots)) == spots
+}
+
+test "a cards file with new fields is read, a broken one is empty" {
+    let s = parse_cards("{\"theme\": 3, \"cards\": [{\"mac\": \"studio\", \"on\": true, \"size\": [1]}]}")
+    assert s == [Spot { mac: "studio", on: true }]
+    for text in ["", "[]", "{\"cards\": 5}", "{\"cards\": [{\"mac\""] { assert parse_cards(text).is_empty() }
+}
+
+test "the switch turns the card of one Mac on and off and keeps its place" {
+    let m = Model { spots: [Spot { mac: "studio", on: true, at: .Some(Place { x: 5, y: 6 }) }] }
+    m.switch_card("studio")
+    assert !m.has_card("studio") && m.spots[0].at == .Some(Place { x: 5, y: 6 })
+    m.switch_card("")
+    assert m.has_card("") && !m.has_card("mini") && m.spots.len() == 2
+}
+
+test "a card lies where it was left, and in a corner of the first screen when that place is gone" {
+    let first = objc.CgRect.new(0.0, 0.0, 1440.0, 875.0)
+    let second = objc.CgRect.new(1440.0, 0.0, 1920.0, 1080.0)
+    let left = Place { x: 1500, y: 100 }
+    assert card_place(.Some(left), [first, second], 0) == objc.CgPoint.new(1500.0, 100.0)
+    let corner = card_place(.Some(left), [first], 0)
+    assert corner == card_place(.None, [first, second], 0) && holds(first, corner)
+    assert corner.y > 600.0 && corner.x < 40.0
+    let next = card_place(.None, [first], 1)
+    assert next.x == corner.x && next.y < corner.y - CARD.to_f64()
+}

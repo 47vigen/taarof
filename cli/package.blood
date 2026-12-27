@@ -1,0 +1,7 @@
+/// The `heavy` command: runs a heavy command with a share of the machine that grows and shrinks.
+Package {
+    name: "taarof"
+    entry: "taarof.main"
+    deps: [Dep { name: "machine", allow_ffi: true }]
+    ffi: Ffi { symbols: ["execvp", "close", "poll", "setenv"] }
+}

@@ -1,0 +1,80 @@
+/// The same answers for agents, as an MCP server: one JSON message a line on standard input and output.
+/// It cannot run commands. That would step around the permission rules agents have for their shell.
+namespace taarof
+
+const PROTOCOL: str = "2025-06-18"
+const LINE_MAX: u64 = 1_048_576
+
+const TOOLS: str = r#"[
+{"name":"status","description":"What heavy commands run on this Mac right now, in every project and agent: their share of workers, memory, and what waits and why. Also the Mac's memory and CPU. Look here before you blame a slow or timed out test.","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}},
+{"name":"report","description":"What heavy work did on this Mac lately: runs, time, waiting, failures, and commands that went around taarof.","inputSchema":{"type":"object","properties":{"days":{"type":"integer","minimum":1,"description":"How many days back, 7 by default"}}},"annotations":{"readOnlyHint":true}},
+{"name":"kill","description":"Stops one run and everything it started. Only for a run you started yourself, or when the person asks for it.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"The run's id from status"}},"required":["id"]},"annotations":{"destructiveHint":true}}
+]"#
+
+/// The answer to one message, or `None` for a notification.
+pub fn answer(line: str) -> Option<str> needs { machine.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let .Ok(message) = (try std.json.Value.parse(line)) else {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"not JSON\"}}")
+    }
+    let .Some(id) = message.get_view("id") else { return .None }
+    let method = text_at(message, "method")
+    let params = (try message.get("params")).ok() ?? std.json.Value.Null
+    let result = if method == "initialize" {
+        let asked = text_at(params, "protocolVersion")
+        let version = std.json.encode(if asked == "" { PROTOCOL } else { asked })
+        "{\"protocolVersion\":$version,\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"taarof\",\"version\":\"$VERSION\"}}"
+    } else if method == "ping" { "{}" }
+    else if method == "tools/list" { "{\"tools\":${TOOLS.replace("\n", "")}}" }
+    else if method == "tools/call" {
+        let (text, is_error) = call(text_at(params, "name"), (try params.get("arguments")).ok() ?? std.json.Value.Null)
+        "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":$is_error}"
+    } else {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"error\":{\"code\":-32601,\"message\":\"no such method\"}}")
+    }
+    .Some("{\"jsonrpc\":\"2.0\",\"id\":${id.encode()},\"result\":$result}")
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    let .Some(at) = v.get_view(key) else { return "" }
+    at.as_str() ?? ""
+}
+
+priv fn call(tool: str, args: std.json.Value) -> (str, bool) needs { machine.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if tool == "status" {
+        let before = machine.cpu()
+        std.time.sleep(std.time.millis(200))
+        return (std.json.encode_pretty(Look { mac: mac_since(before), state: fresh_state(home()) }), false)
+    }
+    if tool == "report" {
+        let days = if args.get_view("days") is .Some(n) { n.as_u64() ?? 7 } else { 7 }
+        return (report(days), false)
+    }
+    if tool == "kill" {
+        let id = text_at(args, "id")
+        return if stop_run(home(), id) { ("stopped $id", false) } else { ("no run $id", true) }
+    }
+    ("no such tool", true)
+}
+
+pub fn serve() -> u8 needs { machine.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let buffer = std.bytes.Bytes.new()
+    let start: u64 = 0
+    loop {
+        let bytes = buffer.view_of()
+        let end = start
+        while end < bytes.len() && bytes[end] != 10 { end += 1 }
+        if end < bytes.len() {
+            let line = std.text.from_utf8_lossy(bytes[start..end])
+            start = end + 1
+            if line.trim().len() > 0 && answer(line) is .Some(text) {
+                std.sys.Stdio.write_out(std.bytes.of_str("$text\n")) ?? ()
+            }
+            continue
+        }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(bytes[start..])
+        buffer = move rest
+        start = 0
+        if buffer.len() > LINE_MAX || (std.sys.Stdio.read_in(mut buffer) ?? 0) == 0 { return 0 }
+    }
+}

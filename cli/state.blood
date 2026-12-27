@@ -1,0 +1,168 @@
+/// Files under `$TAAROF_HOME`. `docs/state.md` describes the one others may read.
+namespace taarof
+
+@derive(std.Json)
+pub struct RunState {
+    pub id: str
+    pub project: str
+    pub command: str
+    pub state: str
+    pub elastic: bool
+    pub live: u64
+    pub limit: u64
+    pub trend: i64
+    pub mb: u64
+    pub started_ms: u64
+    pub note: str
+}
+
+@derive(std.Json)
+pub struct Outside { pub pid: i64 = 0, pub project: str, pub command: str, pub mb: u64 }
+
+@derive(std.Json, Copy)
+pub struct Today {
+    pub runs: u64 = 0
+    pub failures: u64 = 0
+    pub crowded_failures: u64 = 0
+    pub waited_s: u64 = 0
+    pub stopped: u64 = 0
+    pub outside: u64 = 0
+}
+
+@derive(std.Json)
+pub struct State { pub at_ms: u64, pub runs: Vec<RunState>, pub outside: Vec<Outside>, pub today: Today }
+
+/// One line of `log/<date>.jsonl`, written when a run ends.
+@derive(std.Json)
+pub struct Finished {
+    pub at_ms: u64
+    pub project: str
+    pub command: str
+    pub exit: u64
+    pub waited_ms: u64
+    pub ran_ms: u64
+    pub peak_mb: u64
+    pub peak_live: u64
+    pub starved_pct: u64
+    pub others_pct: u64
+    pub crowded: bool
+    pub stopped: bool = false
+}
+
+/// Not under the home folder: agents' sandboxes let their commands write to `/tmp` but not there.
+/// `/tmp` is itself a link, and nothing here may go through one.
+pub fn home() -> str needs { machine.Sys, std.sys.Env, std.sys.Fs } {
+    let .Some(own) = std.sys.Env.var_non_empty("TAAROF_HOME") else { return "/private/tmp/taarof-${machine.user_id()}" }
+    std.sys.Fs.resolve(own) ?? own
+}
+
+/// A place in the home folder, out of reach of what runs in a sandbox.
+pub fn lasting(root: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("TAAROF_HOME") is .Some(_) { return "$root/kept" }
+    "${std.sys.Env.var("HOME") ?? ""}/Library/Application Support/taarof"
+}
+
+/// macOS: refuse a link anywhere in the path, not only at its end.
+const O_NOFOLLOW_ANY: i32 = 0x2000_0000
+const O_DIRECTORY: i32 = 0x0010_0000
+const PRIVATE_DIR: u32 = 448
+const FOR_OTHERS: u16 = 63
+
+/// Makes the state folder and what belongs in it. Anybody may write to `/tmp`, so a folder that is a link, or
+/// not this user's own, may be a trap: what it holds would be deleted, and what is written there read by others.
+pub fn open_home(root: str) needs { Exec, machine.Sys, std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root, PRIVATE_DIR) ?? () }
+    must_be_ours(root, true)?
+    for name in ["runs", "log", "peak", "locks", "out"] {
+        let dir = "$root/$name"
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR) ?? () }
+        must_be_ours(dir, false)?
+    }
+}
+
+priv fn must_be_ours(dir: str, only_us: bool) needs { Exec, machine.Sys, std.os.Libc } fails { std.sys.IoError } {
+    let fd = std.os.Libc.open(dir, std.os.O_RDONLY | std.os.O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY, 0) ?? -1
+    if fd < 0 { fail std.sys.IoError { path: dir.clone(), kind: .Denied } }
+    let s = std.sys.zero_stat()
+    let known = (std.os.Libc.fstat(fd, mut s) ?? -1) == 0
+    unlock(fd)
+    let ours = known && std.sys.stat_uid(s) == machine.user_id() && !(only_us && std.sys.stat_mode(s) & FOR_OTHERS != 0)
+    if !ours { fail std.sys.IoError { path: dir.clone(), kind: .Denied } }
+}
+
+/// The pid a run is named after, or 0 for a name that is not a run's.
+pub fn run_pid(name: str) -> i32 {
+    for b in std.bytes.of_str(name) { if b < '0' || b > '9' { return 0 } }
+    let pid = (try std.num.parse_u64(name)).ok() ?? 0
+    if pid > 0x7FFF_FFFF { 0 } else { pid.to_i32() }
+}
+
+/// Deletes a run's folder by the names a run writes, never a whole tree: whatever else is there is not ours.
+pub fn forget_run(dir: str) needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        let n = entry.name.clone()
+        let ours = n == "limit" || n == "run.json" || n == "stop" || n.starts_with("slot.")
+        if ours && entry.kind != .Dir { std.sys.Fs.remove("$dir/$n") ?? () }
+    }
+    std.sys.Fs.remove(dir) ?? ()
+}
+
+pub fn wall_ms() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1_000_000).to_u64() }
+
+pub fn save(path: str, text: str) needs { std.sys.Fs } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) ?? ()
+}
+
+pub fn read_number(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    (try std.num.parse_u64(text.trim())).ok()
+}
+
+/// The date some days ago as `2026-12-27`, which sorts as text.
+pub fn day_name(days_ago: i64) -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    std.time.format_date(std.time.add_days((std.time.local(now) ?? std.time.utc(now)).date, -days_ago))
+}
+
+pub fn log_path(root: str) -> str needs { std.sys.Clock } { "$root/log/${day_name(0)}.jsonl" }
+
+/// One line of `log/<date>.outside`, written when a heavy command is first seen without this tool.
+@derive(std.Json)
+pub struct Seen { pub at_ms: u64, pub project: str, pub command: str }
+
+pub fn seen_path(root: str) -> str needs { std.sys.Clock } { "$root/log/${day_name(0)}.outside" }
+
+pub fn read_today(root: str) -> Today needs { std.sys.Fs, std.sys.Clock } {
+    let t = Today {}
+    for line in (std.sys.Fs.read_text(log_path(root)) ?? "").lines() {
+        let .Ok(f) = (try std.json.decode<Finished>(line)) else { continue }
+        t.runs += 1
+        t.waited_s += f.waited_ms / 1000
+        if f.stopped { t.stopped += 1 } else if f.exit != 0 { t.failures += 1 }
+        if f.crowded { t.crowded_failures += 1 }
+    }
+    for _ in (std.sys.Fs.read_text(seen_path(root)) ?? "").lines() { t.outside += 1 }
+    t
+}
+
+/// One write, so that lines of two runs do not mix.
+pub fn append_line(path: str, line: str) needs { Exec, std.os.Libc } { append(path, line, O_NOFOLLOW_ANY) }
+
+/// `how` is `O_NOFOLLOW_ANY` in a folder where others may write.
+pub fn append(path: str, line: str, how: i32) needs { Exec, std.os.Libc } {
+    let flags = std.os.O_WRONLY | std.os.O_APPEND | std.os.O_CREAT | std.os.O_CLOEXEC | how
+    let fd = std.os.Libc.open(path, flags, PRIVATE_FILE) ?? -1
+    if fd < 0 { return }
+    let _ = std.os.Libc.write(fd, std.bytes.of_str("$line\n")) ?? 0
+    unlock(fd)
+}
+
+/// The state, without the runs of a controller that is gone.
+pub fn fresh_state(root: str) -> State needs { std.sys.Fs, std.sys.Clock } {
+    let s = read_state(root)
+    if wall_ms() > s.at_ms + 5000 {
+        s.runs = []
+        s.outside = []
+    }
+    s
+}

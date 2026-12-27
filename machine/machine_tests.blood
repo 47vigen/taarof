@@ -1,0 +1,85 @@
+namespace machine
+
+test "reads believable machine numbers" {
+    provide { Sys } {
+        let m = memory()
+        assert m.total_mb >= 8192
+        assert m.used_mb > 1024 && m.used_mb < m.total_mb
+        assert cores() >= 4
+    }
+}
+
+test "a busy loop shows up as CPU time and memory" {
+    provide { Sys, std.sys.Host } {
+        let me = std.sys.Process.pid().to_i32()
+        let .Some(before) = usage(me) else { assert false; return }
+        let until = std.perf.now_ns() + 200_000_000
+        while std.perf.now_ns() < until {}
+        let .Some(after) = usage(me) else { assert false; return }
+        let spent = after.cpu_ns - before.cpu_ns
+        assert spent > 100_000_000 && spent < 400_000_000
+        assert after.runnable_ns >= before.runnable_ns + spent / 2
+    }
+}
+
+test "an ended child's CPU time is counted in its parent" {
+    provide { Sys, std.sys.Host } {
+        let me = std.sys.Process.pid().to_i32()
+        let .Some(before) = usage(me) else { assert false; return }
+        let cmd = std.sys.command("/usr/bin/perl")
+        for a in ["-e", "$$t = times; 1 while times - $$t < 0.3"] { std.sys.arg(mut cmd, a) }
+        let _ = std.sys.Process.run_status(cmd)?
+        let .Some(after) = usage(me) else { assert false; return }
+        let spent = after.ended_cpu_ns - before.ended_cpu_ns
+        assert spent > 250_000_000 && spent < 1_500_000_000
+    }
+}
+
+test "finds children, and notices a dead process" {
+    provide { Sys, std.sys.Host } {
+        let cmd = std.sys.command("/bin/sh")
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, "sleep 5; true")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let pid = child.pid().to_i32()
+        std.time.sleep(std.time.millis(200))
+        assert tree(pid).len() == 2
+        assert is_alive(pid)
+        std.sys.IoChild.abort(move child)
+        assert !is_alive(pid)
+        assert usage(pid) is .None
+    }
+}
+
+test "a process of another user counts as alive" {
+    provide { Sys } { assert is_alive(1) }
+}
+
+test "reads the words a process was started with" {
+    assert parse_args(b"\x02\x00\x00\x00/bin/go\x00\x00\x00go\x00test\x00HOME=/x\x00") == ["go", "test"]
+    assert parse_args(b"\x02\x00\x00\x00/bin/go").len() == 0
+    provide { Sys, std.sys.Host } {
+        let me = std.sys.Process.pid().to_i32()
+        assert all_pids().contains(me)
+        let scratch: Vec<u8> = Vec.filled(ARGS_CAP, 0)
+        assert args_of(me, mut scratch).len() >= 1
+        assert folder_of(me) == std.sys.Fs.resolve(".")?
+    }
+}
+
+test "storage is read, and low under a tenth" {
+    provide { Sys } {
+        let s = storage()
+        assert s.total_mb > 100_000 && s.free_mb < s.total_mb
+    }
+    assert (Storage { total_mb: 1000, free_mb: 99 }).is_low() && !(Storage { total_mb: 1000, free_mb: 100 }).is_low()
+    assert !(Storage {}).is_low()
+}
+
+test "a process knows its parent" {
+    provide { Sys, std.sys.Host } {
+        let me = std.sys.Process.pid().to_i32()
+        let up = parent_of(me)
+        assert up > 0 && tree(up).contains(me) && parent_of(1) == 0
+    }
+}
