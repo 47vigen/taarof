@@ -3,9 +3,10 @@ namespace machine
 test "reads believable machine numbers" {
     provide { Sys } {
         let m = memory()
-        assert m.total_mb >= 8192
+        // GitHub's smallest Macs have 7 GB and three cores.
+        assert m.total_mb >= 4096
         assert m.used_mb > 1024 && m.used_mb < m.total_mb
-        assert cores() >= 4
+        assert cores() >= 2
     }
 }
 
