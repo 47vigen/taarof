@@ -32,7 +32,7 @@ runs**: more when another run ends, fewer when memory gets tight.
 - 🙌 **Nothing to learn.** Agents and scripts type `go test`, `pnpm test` or `pytest` as always, and it is caught.
 - 🧠 **Memory and CPU together.** Both are watched, and workers move to where there is room.
 - 🔒 **Nothing leaves your Mac.** No daemon, no queue server, no telemetry.
-- 🩺 **Honest failures.** When a run fails because the Mac was crowded, it says so, and nobody goes looking for a bug.
+- 💡 **Honest failures.** When a run fails because the Mac was crowded, it says so, and nobody goes looking for a bug.
 - 📊 **A panel in the menu bar** shows who has the memory, CPU and storage, and can stop a run. It can show your other
   Macs too, and put a small card for each on the desktop.
 
