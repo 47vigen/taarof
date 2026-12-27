@@ -1,0 +1,2 @@
+# GitHub does not know Blood yet, and would call this a project of shell scripts.
+*.sh linguist-detectable=false
