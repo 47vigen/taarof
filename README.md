@@ -57,10 +57,11 @@ asks first.
 
 | Agent | How it is caught |
 |---|---|
-| Claude Code, OpenCode | by `taarof init` itself |
+| Claude Code, OpenCode | by `taarof init` itself, also when an app such as T3 Code gives Claude Code a settings folder of its own: then run `init` while the app is open |
 | Antigravity | when you also say yes to the terminal |
 | Codex, Cursor, Gemini | the same way, but nobody has tried them yet |
 
+Agents that were already open when you ran `init`, and apps that started them, keep the old PATH: restart them.
 `taarof init --dry-run` only looks, `--show` tells what is on, and `--remove` takes everything out again; then
 `brew uninstall taarof`. To run one command as if this tool were not there: `TAAROF_OFF=1 go test ./...`.
 

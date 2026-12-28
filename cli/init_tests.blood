@@ -84,12 +84,12 @@ test "what init sets up, it can take back, and only that" {
         std.sys.write_text("/b/taarof-panel", "")?
         std.sys.Fs.symlink("/u/.claude", "/s/gates/links/elsewhere")?
         let all = Wants { claude: true, opencode: true, terminal: true, panel: true }
-        for c in changes_for("/s", "/b/taarof", all)? { assert apply(c) }
-        assert changes_for("/s", "/b/taarof", all)?.is_empty()
+        for c in changes_for("/s", "/b/taarof", all, [])? { assert apply(c) }
+        assert changes_for("/s", "/b/taarof", all, [])?.is_empty()
         assert std.sys.Fs.read_text("/u/.zshenv")?.contains("/s/gates/links")
         assert std.sys.Fs.read_text("/u/.zshrc")?.contains("/s/gates/links") && !std.sys.Fs.exists("/u/.bashrc")?
 
-        for c in changes_for("/s", "/b/taarof", Wants {})? { assert apply(c) }
+        for c in changes_for("/s", "/b/taarof", Wants {}, [])? { assert apply(c) }
         for path in ours("/s") { remove_tree(path) }
         assert std.sys.Fs.read_text("/u/.claude/settings.json")? == BEFORE
         assert std.sys.Fs.read_text("/u/.zshrc")? == "export MINE=1\n"
@@ -97,5 +97,37 @@ test "what init sets up, it can take back, and only that" {
         assert !std.sys.Fs.exists("/u/Library/LaunchAgents/taarof.panel.plist")?
         // Another's folder beside ours stays, and so does what a link among ours led to.
         assert std.sys.Fs.exists("/s/mine")? && !std.sys.Fs.exists("/s/runs")? && !std.sys.Fs.exists("/s/gates")?
+    }
+}
+
+test "Claude Code gets our hook in every folder it keeps settings in, and loses it in all of them" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/u")
+        std.sys.Env.Test.set("TAAROF_HOME", "/s")
+        std.sys.Env.Test.set("CLAUDE_CONFIG_DIR", "/env/claude/")
+        for dir in ["/u/.claude", "/env/claude", "/app/a/claude", "/s/gates", "/b"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/app/a/claude/settings.json", BEFORE)?
+        std.sys.write_text("/b/taarof", "")?
+        // Another tool's hook of the same name is not ours.
+        std.sys.write_text("/u/.claude/settings.json", "{\"hooks\": {\"SessionStart\": [{\"hooks\": [{\"command\": \"rtk hook claude\"}]}]}}")?
+        assert changes_for("/s", "/b/taarof", Wants {}, [])?.is_empty()
+        // A session of an app that gave Claude Code a folder of its own, and one whose folder is gone.
+        let running: Vec<str> = ["/app/a/claude", "/app/gone/claude"]
+        let on = Wants { claude: true }
+        for c in changes_for("/s", "/b/taarof", on, running)? { assert apply(c) }
+        for file in ["/u/.claude/settings.json", "/env/claude/settings.json", "/app/a/claude/settings.json"] {
+            assert std.sys.Fs.read_text(file)?.contains("'/b/taarof' hook claude")
+        }
+        assert !std.sys.Fs.exists("/app/gone/claude/settings.json")?
+        remember_claude("/s", running)
+
+        // Later, with no session open and no CLAUDE_CONFIG_DIR, it still knows them all.
+        std.sys.Env.Test.unset("CLAUDE_CONFIG_DIR")
+        assert changes_for("/s", "/b/taarof", on, [])?.is_empty()
+        for c in changes_for("/s", "/b/taarof", Wants {}, [])? { assert apply(c) }
+        assert std.sys.Fs.read_text("/app/a/claude/settings.json")? == BEFORE
+        assert !std.sys.Fs.read_text("/env/claude/settings.json")?.contains("hook claude")
+        let left = std.sys.Fs.read_text("/u/.claude/settings.json")?
+        assert left.contains("rtk hook claude") && !left.contains("taarof")
     }
 }
