@@ -8,6 +8,7 @@ const USAGE: str = """
     taarof watch               this Mac and its runs, one JSON line a second
     taarof mcp                 the same for agents, as an MCP server on standard input and output
     taarof init                sets this Mac up; --help tells more
+    taarof panel               opens the panel in the menu bar again
     taarof run COMMAND ...     for a command that is itself named like one of these
     """
 
@@ -25,6 +26,7 @@ pub fn main() -> u8 {
         if name == RUSTC_GATE { return if args.is_empty() { 127 } else { gate_rustc(args) } }
         if !is_me(name) { return shim(name, args) }
         let verb = if args.len() > 0 { args[0].clone() } else { "" }
+        if verb == "panel" || (verb == "" && std.sys.Env.var("__CFBundleIdentifier") == .Some(APP_ID)) { return open_panel() }
         let more = args.len() > 1
         if verb == "run" && more { return run_or_say(args[1..]) }
         if verb == "gate" && more { return gate(args[1..]) }

@@ -88,7 +88,11 @@ taarof status              what is running, as JSON
 taarof kill ID             stop a run and everything it started
 taarof report [DAYS]       runs, waiting, crowded failures, and commands that went around it
 taarof mcp                 status, report and kill for agents, as an MCP server
+taarof panel               opens the panel again after Quit
 ```
+
+`taarof init` also puts a small app, `taarof`, in `~/Applications`, so Spotlight and Launchpad can open the panel again
+after Quit.
 
 ## 🔧 Settings
 
