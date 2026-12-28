@@ -66,7 +66,7 @@ Agents that were already open when you ran `init`, and apps that started them, k
 `brew uninstall taarof`. To run one command as if this tool were not there: `TAAROF_OFF=1 go test ./...`.
 
 > [!NOTE]
-> This is the first release, and so far only two Macs use it. When it does something odd on yours, please
+> This is young, and only a few Macs use it so far. When it does something odd on yours, please
 > [open an issue](https://github.com/47vigen/taarof/issues).
 
 ## ⚡ What it does with a command
