@@ -15,8 +15,8 @@ const PANEL_LABEL: str = "taarof.panel"
 /// Agents that start their commands from the login shell, so only the links in the terminal's PATH reach them.
 const SHELL_AGENTS: [(str, str); 4] = [("codex", "Codex"), ("agy", "Antigravity"), ("cursor-agent", "Cursor"), ("gemini", "Gemini")]
 
-/// One file to write, or to delete when there is no text.
-pub struct Change { pub what: str, pub path: str, pub text: Option<str> }
+/// One file to write, or to delete when there is no text. With `link` the text is where a link leads.
+pub struct Change { pub what: str, pub path: str, pub text: Option<str>, pub link: bool = false }
 
 /// What is wanted, each on or off.
 @derive(Copy)
@@ -74,6 +74,13 @@ priv fn opencode_dir() -> str needs { std.sys.Env } {
 priv fn opencode_file() -> str needs { std.sys.Env } { "${opencode_dir()}/plugins/taarof.js" }
 priv fn panel_file() -> str needs { std.sys.Env } { "${user_home()}/Library/LaunchAgents/$PANEL_LABEL.plist" }
 
+/// An app that opens the panel again after Quit, so that Spotlight, Launchpad and Finder know it.
+priv fn app_dir() -> str needs { std.sys.Env } { "${user_home()}/Applications/taarof.app" }
+/// macOS starts an app with this in its environment, and the app is a link to this program.
+pub const APP_ID: str = "taarof.panel.opener"
+/// Its program: macOS hands it the path the link leads to, so this program knows the app by `APP_ID` alone.
+const APP_PROGRAM: str = "taarof-panel"
+
 priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
 
 /// The panel's program lies beside this one.
@@ -112,8 +119,35 @@ pub fn changes_for(root: str, me: str, wants: Wants, running: [str]) -> Vec<Chan
     if wants.panel && panel_program(me) is .Some(program) {
         note(mut out, "the panel opens now and at login", "", true, agent, old, panel_agent(program))
     } else if !wants.panel && old != "" { out.push(Change { what: "the panel no longer opens", path: agent, text: .None }) }
+    let app = app_dir()
+    let info = "$app/Contents/Info.plist"
+    let had = std.sys.Fs.read_text(info) ?? ""
+    // One that cannot be read as text is another's: ours is.
+    let mine = !is_there(info) || had.contains(APP_ID)
+    if wants.panel && mine && panel_program(me) is .Some(_) {
+        note(mut out, "the app taarof opens the panel again", "", true, info, had, APP_INFO)
+        let exe = "$app/Contents/MacOS/$APP_PROGRAM"
+        let to = std.sys.Fs.resolve(me) ?? me.clone()
+        if (std.sys.Fs.resolve(exe) ?? "") != to {
+            out.push(Change { what: "the app taarof opens the panel again", path: exe, text: .Some(me.clone()), link: true })
+        }
+    } else if !wants.panel && had.contains(APP_ID) { out.push(Change { what: "the app taarof is gone", path: app, text: .None }) }
     out
 }
+
+/// Without a Dock icon: the app only asks launchd for the panel, and ends.
+const APP_INFO: str = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0"><dict>
+      <key>CFBundleIdentifier</key><string>taarof.panel.opener</string>
+      <key>CFBundleName</key><string>taarof</string>
+      <key>CFBundleExecutable</key><string>taarof-panel</string>
+      <key>CFBundlePackageType</key><string>APPL</string>
+      <key>LSUIElement</key><true/>
+    </dict></plist>
+
+    """
 
 pub struct NotReadable { pub path: str }
 
@@ -152,11 +186,20 @@ priv fn present(root: str, running: [str]) -> Wants needs { std.sys.Env, std.sys
 /// Writes through a link, because a person may keep these files elsewhere, and keeps the file's permissions.
 priv fn apply(c: Change) -> bool needs { std.sys.Fs } {
     let path = std.sys.Fs.resolve(c.path) ?? c.path.clone()
+    if c.link && c.text is .Some(to) {
+        std.sys.Fs.make_dir_all(std.path.parent(c.path) ?? "/") ?? ()
+        remove_tree(c.path)
+        std.sys.Fs.symlink(to, c.path) ?? ()
+        return (try std.sys.Fs.lstat(c.path)) is .Ok(_)
+    }
     try {
         if c.text is .Some(text) {
             std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
             std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
-        } else { std.sys.Fs.remove(c.path)? }
+        } else {
+            remove_tree(c.path)
+            if is_there(c.path) { std.sys.Fs.remove(c.path)? }
+        }
         true
     } catch { std.sys.IoError { .. } => false }
 }
@@ -187,6 +230,15 @@ priv fn reopen_panel(open: bool) needs { machine.Sys, std.sys.Clock, std.sys.Env
         if !open || launchd(["bootstrap", session.clone(), panel_file()]) { return }
         std.time.sleep(std.time.millis(500))
     }
+}
+
+/// `taarof panel`, and the app: opens the panel again after Quit. One that is open stays as it is.
+pub fn open_panel() -> u8 needs { machine.Sys, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !is_there(panel_file()) { return tell("taarof: the panel is not set up here. taarof init sets it up.", 1) }
+    let session = "gui/${machine.user_id()}"
+    // `kickstart` wants it loaded, which it is unless someone took it out.
+    if launchd(["kickstart", "$session/$PANEL_LABEL"]) || launchd(["bootstrap", session.clone(), panel_file()]) { return 0 }
+    tell("taarof: launchd would not open the panel", 1)
 }
 
 pub fn init(args: [str]) -> u8

@@ -88,6 +88,8 @@ test "what init sets up, it can take back, and only that" {
         assert changes_for("/s", "/b/taarof", all, [])?.is_empty()
         assert std.sys.Fs.read_text("/u/.zshenv")?.contains("/s/gates/links")
         assert std.sys.Fs.read_text("/u/.zshrc")?.contains("/s/gates/links") && !std.sys.Fs.exists("/u/.bashrc")?
+        assert std.sys.Fs.read_text("/u/Applications/taarof.app/Contents/Info.plist")?.contains(APP_ID)
+        assert std.sys.Fs.resolve("/u/Applications/taarof.app/Contents/MacOS/taarof-panel")? == "/b/taarof"
 
         for c in changes_for("/s", "/b/taarof", Wants {}, [])? { assert apply(c) }
         for path in ours("/s") { remove_tree(path) }
@@ -95,6 +97,7 @@ test "what init sets up, it can take back, and only that" {
         assert std.sys.Fs.read_text("/u/.zshrc")? == "export MINE=1\n"
         assert !std.sys.Fs.exists("/u/.config/opencode/plugins/taarof.js")?
         assert !std.sys.Fs.exists("/u/Library/LaunchAgents/taarof.panel.plist")?
+        assert !std.sys.Fs.exists("/u/Applications/taarof.app")?
         // Another's folder beside ours stays, and so does what a link among ours led to.
         assert std.sys.Fs.exists("/s/mine")? && !std.sys.Fs.exists("/s/runs")? && !std.sys.Fs.exists("/s/gates")?
     }
@@ -129,5 +132,31 @@ test "Claude Code gets our hook in every folder it keeps settings in, and loses 
         assert !std.sys.Fs.read_text("/env/claude/settings.json")?.contains("hook claude")
         let left = std.sys.Fs.read_text("/u/.claude/settings.json")?
         assert left.contains("rtk hook claude") && !left.contains("taarof")
+    }
+}
+
+test "an app of the same name that is not ours is left alone" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/u")
+        std.sys.Env.Test.set("TAAROF_HOME", "/s")
+        for dir in ["/u/Applications/taarof.app/Contents", "/b"] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text("/u/Applications/taarof.app/Contents/Info.plist", "<plist>someone.else</plist>")?
+        std.sys.write_text("/b/taarof", "")?
+        std.sys.write_text("/b/taarof-panel", "")?
+        for c in changes_for("/s", "/b/taarof", Wants { panel: true }, [])? { assert !c.path.contains("taarof.app") }
+        for c in changes_for("/s", "/b/taarof", Wants {}, [])? { assert !c.path.contains("taarof.app") }
+    }
+}
+
+test "an app of the same name whose Info.plist is binary is not ours either" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/u")
+        std.sys.Env.Test.set("TAAROF_HOME", "/s")
+        for dir in ["/u/Applications/taarof.app/Contents", "/b"] { std.sys.Fs.make_dir_all(dir)? }
+        // The way Xcode writes it, which is not text.
+        std.sys.Fs.write_atomic("/u/Applications/taarof.app/Contents/Info.plist", b"bplist00\xd1\xff\xfe")?
+        std.sys.write_text("/b/taarof", "")?
+        std.sys.write_text("/b/taarof-panel", "")?
+        for c in changes_for("/s", "/b/taarof", Wants { panel: true }, [])? { assert !c.path.contains("taarof.app") }
     }
 }
