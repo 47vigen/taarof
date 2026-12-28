@@ -108,6 +108,9 @@ test "Claude Code gets our hook in every folder it keeps settings in, and loses 
         for dir in ["/u/.claude", "/env/claude", "/app/a/claude", "/s/gates", "/b"] { std.sys.Fs.make_dir_all(dir)? }
         std.sys.write_text("/app/a/claude/settings.json", BEFORE)?
         std.sys.write_text("/b/taarof", "")?
+        // Another tool's hook of the same name is not ours.
+        std.sys.write_text("/u/.claude/settings.json", "{\"hooks\": {\"SessionStart\": [{\"hooks\": [{\"command\": \"rtk hook claude\"}]}]}}")?
+        assert changes_for("/s", "/b/taarof", Wants {}, [])?.is_empty()
         // A session of an app that gave Claude Code a folder of its own, and one whose folder is gone.
         let running: Vec<str> = ["/app/a/claude", "/app/gone/claude"]
         let on = Wants { claude: true }
@@ -124,6 +127,7 @@ test "Claude Code gets our hook in every folder it keeps settings in, and loses 
         for c in changes_for("/s", "/b/taarof", Wants {}, [])? { assert apply(c) }
         assert std.sys.Fs.read_text("/app/a/claude/settings.json")? == BEFORE
         assert !std.sys.Fs.read_text("/env/claude/settings.json")?.contains("hook claude")
-        assert !std.sys.Fs.read_text("/u/.claude/settings.json")?.contains("hook claude")
+        let left = std.sys.Fs.read_text("/u/.claude/settings.json")?
+        assert left.contains("rtk hook claude") && !left.contains("taarof")
     }
 }

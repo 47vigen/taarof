@@ -63,7 +63,10 @@ pub fn running_claude_dirs() -> Vec<str> needs { machine.Sys, std.sys.Env } {
     out
 }
 
-priv fn has_our_hook(file: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text(file) ?? "").contains(" hook claude") }
+priv fn has_our_hook(file: str) -> bool needs { std.sys.Fs } { is_ours((std.sys.Fs.read_text(file) ?? "")) }
+
+/// Our hook is `'/path/taarof' hook claude`. Other tools have a `hook claude` of their own, such as `rtk hook claude`.
+priv fn is_ours(settings: str) -> bool { settings.contains("' hook claude") }
 
 priv fn opencode_dir() -> str needs { std.sys.Env } {
     "${std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "${user_home()}/.config"}/opencode"
@@ -86,7 +89,7 @@ pub fn changes_for(root: str, me: str, wants: Wants, running: [str]) -> Vec<Chan
         let was = std.sys.Fs.read_text(claude) ?? ""
         // A folder that is not there is a Claude Code that is not either.
         let wanted = wants.claude && is_there(std.path.parent(claude) ?? "")
-        if wanted || was.contains(" hook claude") {
+        if wanted || is_ours(was) {
             let .Some(now) = claude_settings(was, me, wanted) else { fail NotReadable { path: claude.clone() } }
             note(mut out, "Claude Code runs our hook when a session starts", "Claude Code no longer runs our hook", wanted, claude, was, now)
         }
