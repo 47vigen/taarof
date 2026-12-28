@@ -13,7 +13,7 @@ const USAGE: str = """
     """
 
 /// A release has the same number as its tag, `v0.1.0`.
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 /// The tool answers to its first name too.
 pub fn is_me(name: str) -> bool { name == "taarof" || name == "heavy" }
