@@ -62,6 +62,7 @@ Turborepo passes only the variables it knows on to its tasks. There, a worker fi
 | `/tmp/taarof-<uid>` | the runs of now. Sandboxed agents may write there; other users may not |
 | `~/Library/Application Support/taarof/log` | one line for each run, with its command line, for 30 days |
 | `~/.local/share/taarof` | the links, and the files that Node and pytest load |
+| `~/Applications/taarof.app` | opens the panel again after Quit; a link to this program |
 | `~/.config/taarof` | your settings |
 | `~/Library/Application Support/taarof/panel.json` | which cards are on the desktop, and where |
 

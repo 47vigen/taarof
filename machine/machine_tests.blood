@@ -59,11 +59,15 @@ test "a process of another user counts as alive" {
 test "reads the words a process was started with" {
     assert parse_args(b"\x02\x00\x00\x00/bin/go\x00\x00\x00go\x00test\x00HOME=/x\x00") == ["go", "test"]
     assert parse_args(b"\x02\x00\x00\x00/bin/go").len() == 0
+    assert parse_env(b"\x01\x00\x00\x00/bin/go\x00\x00go\x00HOME=/x\x00A=1\x00\x00ptr_munge=\x00") == ["HOME=/x", "A=1"]
+    assert parse_env(b"\x02\x00\x00\x00/bin/go\x00\x00go\x00").len() == 0
     provide { Sys, std.sys.Host } {
         let me = std.sys.Process.pid().to_i32()
         assert all_pids().contains(me)
         let scratch: Vec<u8> = Vec.filled(ARGS_CAP, 0)
         assert args_of(me, mut scratch).len() >= 1
+        assert env_of(me, "HOME", mut scratch) == std.sys.Env.var("HOME")
+        assert env_of(me, "TAAROF_NO_SUCH_THING", mut scratch) is .None
         assert folder_of(me) == std.sys.Fs.resolve(".")?
     }
 }

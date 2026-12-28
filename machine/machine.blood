@@ -215,23 +215,45 @@ pub fn args_of(pid: i32, mut scratch: Vec<u8>) -> Vec<str> needs { Sys } {
     parse_args(scratch.view_of()[0..std.num.min(len, scratch.len())])
 }
 
+/// The value of `key` in the environment a process was started with, read through `scratch` of `ARGS_CAP` bytes.
+/// `.None` when it has none, or is of another user.
+pub fn env_of(pid: i32, key: str, mut scratch: Vec<u8>) -> Option<str> needs { Sys } {
+    let name: [i32; 3] = [CTL_KERN, KERN_PROCARGS2, pid]
+    let len = scratch.len()
+    if Sys.args(mut name, mut scratch, mut len, 0, 0) != 0 { return .None }
+    let start = "$key="
+    for word in parse_env(scratch.view_of()[0..std.num.min(len, scratch.len())]) {
+        if word.starts_with(start) { return .Some(word[start.len()..word.len()].clone()) }
+    }
+    .None
+}
+
 /// `b` holds the argument count, the program's path, zeros, then the arguments and the environment.
-pub fn parse_args(b: [u8]) -> Vec<str> {
+pub fn parse_args(b: [u8]) -> Vec<str> { words_of(b).0 }
+
+/// The environment in `b`, as `KEY=value` words. It ends with the first empty word.
+pub fn parse_env(b: [u8]) -> Vec<str> { words_of(b).1 }
+
+priv fn words_of(b: [u8]) -> (Vec<str>, Vec<str>) {
     let words: Vec<str> = []
-    if b.len() < 4 { return words }
+    let env: Vec<str> = []
+    if b.len() < 4 { return (words, env) }
     let count = b[0].to_u64() | (b[1].to_u64() << 8)
     let at: u64 = 4
     while at < b.len() && b[at] != 0 { at += 1 }
     while at < b.len() && b[at] == 0 { at += 1 }
     let start = at
-    while at < b.len() && words.len() < count {
+    while at < b.len() {
         if b[at] == 0 {
-            words.push(std.text.from_utf8_lossy(b[start..at]))
+            if words.len() < count { words.push(std.text.from_utf8_lossy(b[start..at])) }
+            else if at == start { break }
+            else { env.push(std.text.from_utf8_lossy(b[start..at])) }
             start = at + 1
         }
         at += 1
     }
-    words
+    if words.len() < count { env.clear() }
+    (words, env)
 }
 
 /// The folder a process works in, or "" when it cannot be read.

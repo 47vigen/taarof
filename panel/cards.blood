@@ -1,4 +1,5 @@
-/// The cards on the desktop: a small window for each Mac the person turned on, over the icons and behind all else.
+/// The cards on the desktop: a small window for each Mac the person turned on, over the icons and the widgets of
+/// macOS, and behind all else.
 namespace panel
 
 /// As large as a small widget of macOS, and as round.
@@ -14,6 +15,8 @@ const CARD_NS: u64 = 5_000_000_000
 const SLIP: f64 = 4.0
 /// `kCGDesktopIconWindowLevelKey`
 const DESKTOP_ICONS: i32 = 18
+/// The widgets of macOS lie two levels over the icons, and would hide a card under them.
+const OVER_WIDGETS: i64 = 3
 /// On every Space, still while Mission Control moves the rest, and left out when one cycles through windows.
 const PART_OF_DESKTOP: u64 = 0x51
 /// `NSWindowOcclusionStateVisible`
@@ -91,7 +94,7 @@ priv fn open_card(app: Obj, mac: str, dark: bool) -> Option<Card> needs { Cocoa,
         sh.close()
         return .None
     }
-    Cocoa.set_level(window, Cocoa.level_of(DESKTOP_ICONS).to_i64() + 1)
+    Cocoa.set_level(window, Cocoa.level_of(DESKTOP_ICONS).to_i64() + OVER_WIDGETS)
     Cocoa.set_behavior(window, PART_OF_DESKTOP)
     dress(mut sh, dark, CARD_RADIUS)
     .Some(Card { mac: mac.clone(), sh, s: ui.Session.open<Msg>(64, CARD, CARD), window, dark, from: objc.CgPoint.zero() })

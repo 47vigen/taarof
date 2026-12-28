@@ -18,7 +18,13 @@ start=$(sum)
 
 taarof init --yes --terminal --dry-run > /dev/null; check "a dry run changes nothing" "$(sum)" "$start"
 taarof init < /dev/null > /dev/null; check "without a person and without --yes it does nothing" "$? $(sum)" "2 $start"
+# A session that an app started with a settings folder of its own, as T3 Code does.
+# A program of Apple's would not show its environment.
+mkdir -p "$HOME/app/claude"; printf '#include <unistd.h>\nint main(void) { pause(); }\n' | cc -x c - -o "$all/bin/claude"
+CLAUDE_CONFIG_DIR="$HOME/app/claude" claude & session=$!; sleep 0.2
 taarof init --yes > /dev/null; check "init answers well" "$?" 0
+kill $session; wait $session 2> /dev/null
+check "a session's own settings folder gets the hook too" "$(grep -c ' hook claude' "$HOME/app/claude/settings.json")" 1
 check "settings behind a link stay behind it" "$(readlink "$HOME/.claude/settings.json")" "$HOME/dotfiles/settings.json"
 check "the terminal is left alone unless asked" "$(cat "$HOME/.zshrc")" "export MINE=1"
 taarof init --yes --terminal > /dev/null; once=$(sum); taarof init --yes > /dev/null; check "twice is the same as once" "$(sum)" "$once"
@@ -51,6 +57,7 @@ fi
 if [ "${1:-}" = --remove ]; then
   taarof init --remove > /dev/null; check "remove answers well" "$?" 0
   check "our files are gone" "$(ls "$TAAROF_HOME" 2> /dev/null; find "$HOME" -name '*taarof*')" ""
+  check "the session's hook is gone too, with nobody running" "$(grep -c ' hook claude' "$HOME/app/claude/settings.json")" 0
   check "the start file is as before" "$(cat "$HOME/.zshrc")" "export MINE=1"
 fi
 echo "looked at in $all"
