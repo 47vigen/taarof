@@ -24,9 +24,47 @@ pub struct Wants { pub claude: bool = false, pub opencode: bool = false, pub ter
 
 priv fn user_home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
 
-priv fn claude_file() -> str needs { std.sys.Env } {
-    "${std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "${user_home()}/.claude"}/settings.json"
+/// Every settings file of Claude Code that is known: its usual one, the one `CLAUDE_CONFIG_DIR` names here, those of
+/// the sessions in `running`, and those that have our hook from before. Apps that start Claude Code, such as T3 Code,
+/// may give it a folder of its own, and only its sessions know which.
+pub fn claude_files(root: str, running: [str]) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let dirs: Vec<str> = []
+    if std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") is .Some(dir) { dirs.push(dir) }
+    dirs.push("${user_home()}/.claude")
+    for dir in running { dirs.push(dir.clone()) }
+    let out: Vec<str> = []
+    for dir in dirs {
+        let file = if dir.ends_with("/") { "${dir}settings.json" } else { "$dir/settings.json" }
+        if dir != "" && !out.contains(file) { out.push(file) }
+    }
+    for file in (std.sys.Fs.read_text(claude_list(root)) ?? "").split("\n") {
+        if file != "" && !out.contains(file) { out.push(file.clone()) }
+    }
+    out
 }
+
+/// Where init keeps the settings files that got our hook, for `--show` and `--remove`.
+priv fn claude_list(root: str) -> str needs { std.sys.Env } { "${share_dir(root)}/claude" }
+
+/// The folders that Claude Code's sessions of now were told to keep their settings in. Only those in this home: a
+/// test's own home must never reach the person's.
+pub fn running_claude_dirs() -> Vec<str> needs { machine.Sys, std.sys.Env } {
+    let out: Vec<str> = []
+    let home = "${user_home()}/"
+    let scratch: Vec<u8> = Vec.filled(machine.ARGS_CAP, 0)
+    for pid in machine.all_pids() {
+        let words = machine.args_of(pid, mut scratch)
+        let .Some(program) = words.get_view(0) else { continue }
+        if program != "claude" && !program.ends_with("/claude") { continue }
+        if machine.env_of(pid, "CLAUDE_CONFIG_DIR", mut scratch) is .Some(dir) {
+            if home != "/" && dir.starts_with(home) && !out.contains(dir) { out.push(dir) }
+        }
+    }
+    out
+}
+
+priv fn has_our_hook(file: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.read_text(file) ?? "").contains(" hook claude") }
+
 priv fn opencode_dir() -> str needs { std.sys.Env } {
     "${std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "${user_home()}/.config"}/opencode"
 }
@@ -42,13 +80,16 @@ priv fn panel_program(me: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 /// The files that have to change for `wants`. Fails with the path of a file that cannot be understood.
-pub fn changes_for(root: str, me: str, wants: Wants) -> Vec<Change> needs { std.sys.Env, std.sys.Fs } fails { NotReadable } {
+pub fn changes_for(root: str, me: str, wants: Wants, running: [str]) -> Vec<Change> needs { std.sys.Env, std.sys.Fs } fails { NotReadable } {
     let out: Vec<Change> = []
-    let claude = claude_file()
-    let was = std.sys.Fs.read_text(claude) ?? ""
-    if wants.claude || was.contains(" hook claude") {
-        let .Some(now) = claude_settings(was, me, wants.claude) else { fail NotReadable { path: claude } }
-        note(mut out, "Claude Code runs our hook when a session starts", "Claude Code no longer runs our hook", wants.claude, claude, was, now)
+    for claude in claude_files(root, running) {
+        let was = std.sys.Fs.read_text(claude) ?? ""
+        // A folder that is not there is a Claude Code that is not either.
+        let wanted = wants.claude && is_there(std.path.parent(claude) ?? "")
+        if wanted || was.contains(" hook claude") {
+            let .Some(now) = claude_settings(was, me, wanted) else { fail NotReadable { path: claude.clone() } }
+            note(mut out, "Claude Code runs our hook when a session starts", "Claude Code no longer runs our hook", wanted, claude, was, now)
+        }
     }
     let plugin = opencode_file()
     let has = std.sys.Fs.read_text(plugin) ?? ""
@@ -94,9 +135,11 @@ priv fn panel_agent(program: str) -> str {
 }
 
 /// What is set up now.
-priv fn present(root: str) -> Wants needs { std.sys.Env, std.sys.Fs } {
+priv fn present(root: str, running: [str]) -> Wants needs { std.sys.Env, std.sys.Fs } {
+    let claude = false
+    for file in claude_files(root, running) { if has_our_hook(file) { claude = true } }
     Wants {
-        claude: (std.sys.Fs.read_text(claude_file()) ?? "").contains(" hook claude")
+        claude
         opencode: is_there(opencode_file())
         terminal: (std.sys.Fs.read_text("${user_home()}/.zshrc") ?? "").contains(path_line(root))
         panel: is_there(panel_file())
@@ -153,8 +196,9 @@ pub fn init(args: [str]) -> u8
     }
     let root = home()
     let me = lasting_path(root)
-    let now = present(root)
-    if flags.contains("--show") { return show(root, now) }
+    let running = running_claude_dirs()
+    let now = present(root, running)
+    if flags.contains("--show") { return show(root, now, running) }
     let remove = flags.contains("--remove")
     let asks = !remove && !flags.contains("--yes") && !flags.contains("--dry-run")
     if asks && !std.sys.Stdio.is_tty(0) { return tell("taarof: nobody is here to ask. Say --yes, or --dry-run to only look.", 2) }
@@ -162,7 +206,7 @@ pub fn init(args: [str]) -> u8
 
     let wants = Wants {}
     if !remove {
-        wants.claude = is_there(std.path.parent(claude_file()) ?? "")
+        for file in claude_files(root, running) { if is_there(std.path.parent(file) ?? "") { wants.claude = true } }
         wants.opencode = is_there(opencode_dir())
         wants.terminal = flags.contains("--terminal") || now.terminal
         wants.panel = panel_program(me) is .Some(_)
@@ -176,12 +220,13 @@ pub fn init(args: [str]) -> u8
         wants.terminal = ask("Also catch commands in the terminal and in scripts?", now.terminal || flags.contains("--terminal"))
         if wants.panel { wants.panel = ask("Show the panel in the menu bar, now and at login?", true) }
     }
-    let changes = try { changes_for(root, me, wants)? } catch {
+    let changes = try { changes_for(root, me, wants, running)? } catch {
         NotReadable { path } => { return tell("taarof: $path is not right, so nothing was changed", 1) }
     }
     if changes.is_empty() && !remove {
         if flags.contains("--dry-run") { return tell("Everything is already set up.", 0) }
         refresh_links(root, me)
+        remember_claude(root, running)
         // After an update the open panel is still the old program.
         if wants.panel { reopen_panel(true) }
         return tell("Everything is already set up.", 0)
@@ -201,7 +246,18 @@ pub fn init(args: [str]) -> u8
         return tell("taarof is out of this Mac's way. Your own settings are still in ${settings_dir(root)}.", if ok { 0 } else { 1 })
     }
     refresh_links(root, me)
+    remember_claude(root, running)
     tell("Done. New sessions and new terminals use it, those that are open do not.", if ok { 0 } else { 1 })
+}
+
+/// Notes the settings files that have our hook now, so that a later init finds them without their sessions.
+pub fn remember_claude(root: str, running: [str]) needs { std.sys.Env, std.sys.Fs } {
+    let ours: Vec<str> = []
+    for file in claude_files(root, running) { if has_our_hook(file) { ours.push(file.clone()) } }
+    let list = claude_list(root)
+    if ours.is_empty() { std.sys.Fs.remove(list) ?? (); return }
+    std.sys.Fs.make_dir_all(share_dir(root)) ?? ()
+    std.sys.Fs.write_atomic(list, std.bytes.of_str("${std.text.join(ours, "\n")}\n")) ?? ()
 }
 
 /// Everything this tool ever made for itself. `$TAAROF_HOME` may hold other things too, so its parts are named.
@@ -218,11 +274,16 @@ pub fn remove_tree(path: str) needs { std.sys.Fs } {
     std.sys.Fs.remove(path) ?? ()
 }
 
-priv fn show(root: str, now: Wants) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn show(root: str, now: Wants, running: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let links: Vec<str> = []
     for e in std.sys.Fs.list(links_dir(root)) ?? [] { links.push(e.name.clone()) }
     links.sort()
-    tell("Claude Code  ${if now.claude { "on" } else { "off" }}\nOpenCode     ${if now.opencode { "on" } else { "off" }}\nterminal     ${if now.terminal { "on" } else { "off" }}\npanel        ${if now.panel { "on" } else { "off" }}\ncatches      ${std.text.join(links, " ")}\nsettings     ${settings_dir(root)}/config.json", 0)
+    let claude = ""
+    for file in claude_files(root, running) {
+        if !is_there(std.path.parent(file) ?? "") { continue }
+        claude.push("\n  ${if has_our_hook(file) { "on " } else { "off" }}        $file")
+    }
+    tell("Claude Code  ${if now.claude { "on" } else { "off" }}$claude\nOpenCode     ${if now.opencode { "on" } else { "off" }}\nterminal     ${if now.terminal { "on" } else { "off" }}\npanel        ${if now.panel { "on" } else { "off" }}\ncatches      ${std.text.join(links, " ")}\nsettings     ${settings_dir(root)}/config.json", 0)
 }
 
 priv fn tell(text: str, code: u8) -> u8 needs { std.sys.Stdio } {
